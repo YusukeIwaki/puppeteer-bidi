@@ -77,7 +77,7 @@ module Puppeteer
       def self.convert_cookies_expiry_cdp_to_bidi(expiry)
         return nil if expiry.nil? || expiry == -1
 
-        expiry
+        expiry.floor
       end
 
       # @rbs partition_key: String | Hash[String, untyped] | Hash[Symbol, untyped] | nil -- Partition key
@@ -140,7 +140,7 @@ module Puppeteer
 
         return true if cookie_domain == url_hostname
 
-        cookie_domain.start_with?(".") && url_hostname.end_with?(cookie_domain)
+        cookie_domain.start_with?(".") && ".#{url_hostname}".end_with?(cookie_domain)
       end
 
       # @rbs cookie: Hash[String, untyped] -- Puppeteer cookie

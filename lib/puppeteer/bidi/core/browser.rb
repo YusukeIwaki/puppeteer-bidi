@@ -120,8 +120,59 @@ module Puppeteer
             result = @session.async_send_command('browser.createUserContext', params).wait
             user_context_id = result['userContext']
 
+            if options[:download_behavior]
+              set_download_behavior(options[:download_behavior], user_context_id).wait
+            end
             create_user_context_object(user_context_id)
           end
+        end
+
+        # @rbs behavior: Hash[Symbol | String, untyped] -- Download policy and optional path
+        # @rbs user_context: String -- Target user context
+        # @rbs return: Async::Task[untyped]
+        def set_download_behavior(behavior, user_context)
+          raise BrowserDisconnectedError, @reason if disconnected?
+
+          options = behavior.transform_keys(&:to_sym)
+          Async do
+            case options[:policy].to_s
+            when "default"
+              next
+            when "allow"
+              path = options[:download_path] || options[:downloadPath]
+              raise UnsupportedOperationError, "`downloadPath` is required in `allow` download behavior" unless path
+
+              policy = { type: "allowed", destinationFolder: path }
+            when "deny"
+              policy = { type: "denied" }
+            else
+              raise UnsupportedOperationError, "`#{options[:policy]}` is not supported in WebDriver BiDi"
+            end
+            @session.async_send_command("browser.setDownloadBehavior", {
+              downloadBehavior: policy, userContexts: [user_context]
+            }).wait
+          end
+        end
+
+        # @rbs path: String -- Absolute path to an unpacked extension
+        # @rbs return: Async::Task[String]
+        def install_extension(path)
+          raise BrowserDisconnectedError, @reason if disconnected?
+
+          Async do
+            result = @session.async_send_command("webExtension.install", {
+              extensionData: { type: "path", path: path }
+            }).wait
+            result.fetch("extension")
+          end
+        end
+
+        # @rbs id: String -- Extension identifier
+        # @rbs return: Async::Task[untyped]
+        def uninstall_extension(id)
+          raise BrowserDisconnectedError, @reason if disconnected?
+
+          @session.async_send_command("webExtension.uninstall", { extension: id })
         end
 
         # Remove a network intercept

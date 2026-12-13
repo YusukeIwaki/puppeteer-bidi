@@ -162,6 +162,11 @@ RSpec.describe 'Page.waitForNavigation' do
   end
 
   it 'should be cancellable' do
-    skip 'Requires JS-specific AbortController/signal support.'
+    with_test_state do |page:, **|
+      signal = Puppeteer::Bidi::AbortSignal.new
+      task = Async { page.wait_for_navigation(signal: signal) }
+      signal.abort
+      expect { task.wait }.to raise_error(Puppeteer::Bidi::AbortError, /aborted/)
+    end
   end
 end

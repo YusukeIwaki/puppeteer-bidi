@@ -22,7 +22,7 @@ module Puppeteer
           context
         end
 
-        attr_reader :id, :user_context, :parent, :original_opener, :default_realm, :navigation, :inflight_requests,
+        attr_reader :id, :user_context, :parent, :original_opener, :default_realm, :navigation,
                     :window_id
 
         def initialize(user_context, parent, id, url, original_opener, client_window)
@@ -41,10 +41,9 @@ module Puppeteer
           @navigation = nil
           @emulation_state = { javascript_enabled: true }
           @client_hints_are_set = false
-          @inflight_requests = 0
-          @inflight_mutex = Thread::Mutex.new
 
           @default_realm = WindowRealm.from(self)
+          @default_realm.on(:worker) { |worker| emit(:worker, worker) }
         end
 
         # Check if the context is closed
@@ -394,7 +393,7 @@ module Puppeteer
           raise BrowsingContextClosedError, @reason if closed?
 
           # Remove GMT prefix for interop between CDP and BiDi
-          timezone_id = timezone_id&.sub(/^GMT/, '')
+          timezone_id = timezone_id&.sub(/\AGMT(?=[+-])/, '')
 
           session.async_send_command('emulation.setTimezoneOverride', {
             timezone: timezone_id,
@@ -481,6 +480,43 @@ module Puppeteer
           session.subscribe(events, [@id])
         end
 
+        DEVICE_PROMPT_EVENT = "bluetooth.requestDevicePromptUpdated"
+
+        def wait_for_device_prompt(timeout)
+          raise BrowsingContextClosedError, @reason if closed?
+
+          AsyncUtils.async_timeout(timeout, -> do
+            result = Async::Promise.new
+            listener = proc do |event|
+              result.resolve(event) if event["context"] == @id && !result.resolved?
+            end
+            closed = proc { |reason| result.reject(BrowsingContextClosedError.new(reason)) unless result.resolved? }
+            session.on(DEVICE_PROMPT_EVENT, &listener)
+            once(:closed, &closed)
+            begin
+              @device_prompt_lock ||= Async::Semaphore.new(1)
+              @device_prompt_lock.acquire do
+                unless @device_prompt_enabled
+                  session.subscribe([DEVICE_PROMPT_EVENT], [@id]).wait
+                  @device_prompt_enabled = true
+                end
+              end
+              result.wait
+            ensure
+              session.off(DEVICE_PROMPT_EVENT, &listener)
+              off(:closed, &closed)
+            end
+          end)
+        end
+
+        def handle_device_prompt(prompt, device = nil)
+          raise BrowsingContextClosedError, @reason if closed?
+
+          params = { context: @id, prompt: prompt, accept: !device.nil? }
+          params[:device] = device unless device.nil?
+          session.async_send_command("bluetooth.handleRequestDevicePrompt", params)
+        end
+
         # Override dispose to emit :closed event before setting @disposed = true
         # This is needed because EventEmitter#emit returns early if @disposed is true
         def dispose
@@ -524,7 +560,7 @@ module Puppeteer
 
         def initialize_context
           # Listen for user context closure
-          @user_context.once(:closed) do |reason|
+          listen(@user_context, :closed) do |reason|
             dispose_context("Browsing context already closed: #{reason}")
           end
 
@@ -534,14 +570,14 @@ module Puppeteer
 
         def setup_event_listeners
           # Context destroyed
-          session.on('browsingContext.contextDestroyed') do |info|
+          listen(session, 'browsingContext.contextDestroyed') do |info|
             next unless info['context'] == @id
             dispose_children('Parent browsing context was disposed')
             dispose_context('Browsing context already closed.')
           end
 
           # Child context created
-          session.on('browsingContext.contextCreated') do |info|
+          listen(session, 'browsingContext.contextCreated') do |info|
             next unless info['parent'] == @id
 
             child_context = BrowsingContext.from(
@@ -562,54 +598,54 @@ module Puppeteer
             emit(:browsingcontext, child_context)
           end
 
+          listen(session, "browsingContext.navigationCommitted") do |info|
+            next unless info["context"] == @id
+
+            emit(:navigation_committed, info["navigation"])
+          end
+
           # History updated
-          session.on('browsingContext.historyUpdated') do |info|
+          listen(session, 'browsingContext.historyUpdated') do |info|
             next unless info['context'] == @id
             @url = info['url']
             emit(:history_updated, nil)
           end
 
           # Fragment navigated (anchor links, hash changes)
-          session.on('browsingContext.fragmentNavigated') do |info|
+          listen(session, 'browsingContext.fragmentNavigated') do |info|
             next unless info['context'] == @id
             @url = info['url']
             emit(:fragment_navigated, nil)
           end
 
           # DOM content loaded
-          session.on('browsingContext.domContentLoaded') do |info|
+          listen(session, 'browsingContext.domContentLoaded') do |info|
             next unless info['context'] == @id
             @url = info['url']
             emit(:dom_content_loaded, nil)
           end
 
           # Page loaded
-          session.on('browsingContext.load') do |info|
+          listen(session, 'browsingContext.load') do |info|
             next unless info['context'] == @id
             @url = info['url']
             emit(:load, nil)
           end
 
           # Navigation started
-          session.on('browsingContext.navigationStarted') do |info|
+          listen(session, 'browsingContext.navigationStarted') do |info|
             next unless info['context'] == @id
 
             # Skip if navigation hasn't finished
             next if @navigation && !@navigation.disposed?
 
             # Create new navigation
-            @navigation = Navigation.from(self)
-
-            # Wrap navigation in EventEmitter and register with disposables
-            # This follows Puppeteer's pattern: new EventEmitter(this.#navigation)
-            navigation_emitter = EventEmitter.new
-            @disposables.use(navigation_emitter)
+            @navigation = Navigation.from(self, info["navigation"])
 
             # Listen for navigation completion events to update URL
             # Puppeteer: for (const eventName of ['fragment', 'failed', 'aborted'])
             [:fragment, :failed, :aborted].each do |event_name|
               @navigation.once(event_name) do |data|
-                navigation_emitter.dispose
                 @url = data[:url]
               end
             end
@@ -619,7 +655,7 @@ module Puppeteer
           end
 
           # Network events
-          session.on('network.beforeRequestSent') do |event|
+          listen(session, 'network.beforeRequestSent') do |event|
             next unless event['context'] == @id
 
             first_event_for_request = track_inflight_request(event)
@@ -630,26 +666,26 @@ module Puppeteer
             emit(:request, request)
           end
 
-          session.on('network.responseCompleted') do |event|
+          listen(session, 'network.responseCompleted') do |event|
             next unless event['context'] == @id
 
             finish_inflight_request(event)
           end
 
-          session.on('network.fetchError') do |event|
+          listen(session, 'network.fetchError') do |event|
             next unless event['context'] == @id
 
             finish_inflight_request(event)
           end
 
           # Log entries
-          session.on('log.entryAdded') do |entry|
+          listen(session, 'log.entryAdded') do |entry|
             next unless entry.dig('source', 'context') == @id
             emit(:log, entry)
           end
 
           # User prompts
-          session.on('browsingContext.userPromptOpened') do |info|
+          listen(session, 'browsingContext.userPromptOpened') do |info|
             next unless info['context'] == @id
 
             user_prompt = UserPrompt.from(self, info)
@@ -657,40 +693,22 @@ module Puppeteer
           end
 
           # File dialog
-          session.on('input.fileDialogOpened') do |info|
+          listen(session, 'input.fileDialogOpened') do |info|
             next unless info['context'] == @id
             emit(:filedialogopened, info)
           end
         end
 
+        # Redirects and authentication retries are forwarded by Request itself.
         def track_inflight_request(event)
           key = inflight_request_key(event)
-          return false unless key
+          return false unless key && !@inflight_request_ids.key?(key)
 
-          inflight = nil
-          @inflight_mutex.synchronize do
-            unless @inflight_request_ids.key?(key)
-              @inflight_request_ids[key] = true
-              @inflight_requests += 1
-              inflight = @inflight_requests
-            end
-          end
-          emit(:inflight_changed, { inflight: inflight }) if inflight
-          !inflight.nil?
+          @inflight_request_ids[key] = true
         end
 
         def finish_inflight_request(event)
-          key = inflight_request_key(event)
-          return unless key
-
-          inflight = nil
-          @inflight_mutex.synchronize do
-            if @inflight_request_ids.delete(key)
-              @inflight_requests -= 1
-              inflight = @inflight_requests
-            end
-          end
-          emit(:inflight_changed, { inflight: inflight }) if inflight
+          @inflight_request_ids.delete(inflight_request_key(event))
         end
 
         def inflight_request_key(event)

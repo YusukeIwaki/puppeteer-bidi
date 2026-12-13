@@ -241,7 +241,7 @@ module Puppeteer
           end
 
           result = @apply.call(*args)
-          result = AsyncUtils.await(result)
+          send_result(data_handle, AsyncUtils.await(result))
         rescue StandardError => e
           if e.is_a?(ThrownValue)
             send_thrown_value(data_handle, e.value)
@@ -250,12 +250,9 @@ module Puppeteer
           else
             send_error(data_handle, e)
           end
+        ensure
           dispose_call_handles(args_handle, handles)
-          return
         end
-
-        send_result(data_handle, result)
-        dispose_call_handles(args_handle, handles)
       end
 
       # Send a successful response back to the page.
@@ -268,8 +265,6 @@ module Puppeteer
             resolve(result);
           }
         JS
-      rescue StandardError => e
-        debug_error(e)
       end
 
       # Send an error response back to the page.

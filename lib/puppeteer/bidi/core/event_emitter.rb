@@ -10,6 +10,7 @@ module Puppeteer
         # @rbs return: void
         def initialize
           @listeners = Hash.new { |h, k| h[k] = [] }
+          @once_handlers = ObjectSpace::WeakMap.new
           @disposed = false
         end
 
@@ -35,6 +36,7 @@ module Puppeteer
             off(event, &wrapper)
             block.call(*args)
           end
+          @once_handlers[wrapper] = block
           on(event, &wrapper)
           self
         end
@@ -46,7 +48,9 @@ module Puppeteer
         def off(event, &block)
           event_sym = event.to_sym
           if block
-            @listeners[event_sym].delete(block)
+            listeners = @listeners[event_sym]
+            index = listeners.rindex { |handler| handler == block || @once_handlers[handler] == block }
+            listeners.delete_at(index) if index
           else
             @listeners.delete(event_sym)
           end

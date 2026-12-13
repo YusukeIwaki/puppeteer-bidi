@@ -7,6 +7,75 @@ require 'async/barrier'
 
 module Puppeteer
   module Bidi
+    # Non-exception abort reasons (including nil and false) remain available to callers.
+    class AbortError < Error
+      attr_reader :reason
+
+      def initialize(reason)
+        @reason = reason
+        super("This operation was aborted")
+      end
+    end
+
+    # Cooperative cancellation shared by operations in the current Async reactor.
+    class AbortSignal
+      attr_reader :reason
+
+      def initialize
+        @aborted = false
+        @waiters = []
+      end
+
+      # @rbs milliseconds: Numeric -- Deadline in milliseconds
+      # @rbs return: AbortSignal
+      def self.timeout(milliseconds)
+        signal = new
+        Async do
+          sleep(milliseconds / 1000.0)
+          signal.abort(TimeoutError.new("The operation was aborted due to timeout"))
+        end
+        signal
+      end
+
+      def aborted?
+        @aborted
+      end
+
+      # @rbs reason: untyped -- Exception or arbitrary cancellation reason
+      # @rbs return: void
+      def abort(reason = nil)
+        return if @aborted
+
+        @reason = reason
+        @aborted = true
+        @waiters.dup.each { |waiter| waiter.reject(abort_error) unless waiter.resolved? }
+      end
+
+      # @api private
+      def run(&operation)
+        raise abort_error if aborted?
+
+        result = Async::Promise.new
+        @waiters << result
+        task = Async do
+          value = operation.call
+          result.resolve(value) unless result.resolved?
+        rescue StandardError => error
+          result.reject(error) unless result.resolved?
+        end
+        result.wait
+      ensure
+        @waiters.delete(result) if result
+        task&.stop
+      end
+
+      private
+
+      def abort_error
+        reason.is_a?(Exception) ? reason : AbortError.new(reason)
+      end
+    end
+
     # Utility methods for working with Async tasks
     # Provides Promise.all and Promise.race equivalents using Async::Barrier
     module AsyncUtils

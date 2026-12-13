@@ -5,6 +5,12 @@ module Puppeteer
   module Bidi
     # ConsoleMessage represents a browser console/log entry.
     class ConsoleMessage
+      attr_reader :frame, :worker
+
+      def page
+        @frame&.page
+      end
+
       attr_reader :type, :text, :args, :location, :stack_trace
 
       # @rbs type: String -- Console message type
@@ -13,7 +19,9 @@ module Puppeteer
       # @rbs location: Hash[Symbol, untyped]? -- Source location
       # @rbs stack_trace: Array[Hash[Symbol, untyped]] -- Stack trace frames
       # @rbs return: void
-      def initialize(type:, text:, args: [], location: nil, stack_trace: [])
+      def initialize(type:, text:, args: [], location: nil, stack_trace: [], frame: nil, worker: nil)
+        @frame = frame
+        @worker = worker
         @type = type
         @text = text
         @args = args

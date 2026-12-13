@@ -343,15 +343,31 @@ RSpec.describe 'Frame.waitForFunction', type: :integration do
   end
 
   it 'should be cancellable with an abort signal' do
-    skip 'Requires JS-specific AbortController/signal support.'
+    with_test_state do |page:, server:, **|
+      page.goto(server.empty_page)
+      signal = Puppeteer::Bidi::AbortSignal.new
+      task = Async { page.wait_for_function("() => globalThis.__done", signal: signal) }
+      signal.abort
+      expect { task.wait }.to raise_error(Puppeteer::Bidi::AbortError, /aborted/)
+    end
   end
 
   it 'should not cause an unhandled error when aborted' do
-    skip 'Requires JS-specific AbortController/signal support.'
+    with_test_state do |page:, **|
+      signal = Puppeteer::Bidi::AbortSignal.new
+      signal.abort
+      expect { page.wait_for_function("() => false", signal: signal) }.to raise_error(/aborted/)
+    end
   end
 
   it 'can start multiple tasks without warnings when aborted' do
-    skip 'Requires JS-specific AbortController/signal support.'
+    with_test_state do |page:, **|
+      signal = Puppeteer::Bidi::AbortSignal.new
+      2.times do
+        page.wait_for_function("() => true", signal: signal).dispose
+      end
+      expect { signal.abort }.not_to output.to_stderr
+    end
   end
 end
 
@@ -437,7 +453,13 @@ RSpec.describe 'Frame.waitForSelector', type: :integration do
   end
 
   it 'should be cancellable' do
-    skip 'AbortController/signal support needed for cancellation, which is JS-specific.'
+    with_test_state do |page:, server:, **|
+      page.goto(server.empty_page)
+      signal = Puppeteer::Bidi::AbortSignal.new
+      task = Async { page.wait_for_selector("wrong", signal: signal) }
+      signal.abort
+      expect { task.wait }.to raise_error(Puppeteer::Bidi::AbortError, /aborted/)
+    end
   end
 
   it 'should work with removed MutationObserver' do

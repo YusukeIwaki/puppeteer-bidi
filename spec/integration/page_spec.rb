@@ -86,7 +86,6 @@ RSpec.describe 'Page' do
 
   describe 'Page.Events.Load' do
     it 'should fire when expected' do
-      pending 'Page load event emission needs verification'
 
       with_test_state do |page:, server:, **|
         load_fired = false
@@ -102,7 +101,6 @@ RSpec.describe 'Page' do
   describe 'Page.Events.DOMContentLoaded' do
     it 'should fire when expected' do
       with_test_state do |page:, **|
-        pending 'Page domcontentloaded event not implemented'
 
         dom_loaded = false
         page.once(:domcontentloaded) { dom_loaded = true }
@@ -378,8 +376,6 @@ RSpec.describe 'Page' do
 
   describe 'Page.waitForNetworkIdle' do
     it 'should work' do
-      pending 'waitForNetworkIdle block API not implemented'
-
       with_test_state do |page:, server:, **|
         server.set_route('/fetch-request-a.js') do |_req, writer|
           sleep 0.1
@@ -395,6 +391,30 @@ RSpec.describe 'Page' do
         end
 
         expect(idle_reached).to be true
+      end
+    end
+
+    it "resets the idle interval after successive fetches" do
+      with_test_state do |page:, server:, **|
+        page.goto(server.empty_page)
+        idle = Async do
+          result = page.wait_for_network_idle
+          [result, Process.clock_gettime(Process::CLOCK_MONOTONIC)]
+        end
+        page.evaluate(<<~JS)
+          async () => {
+            await Promise.all([fetch('/digits/1.png'), fetch('/digits/2.png')]);
+            await new Promise(resolve => setTimeout(resolve, 200));
+            await fetch('/digits/3.png');
+            await new Promise(resolve => setTimeout(resolve, 200));
+            await fetch('/digits/4.png');
+          }
+        JS
+        done = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        result, idle_at = idle.wait
+        expect(result).to be_nil
+        expect(idle_at).to be > done
+        expect(idle_at - done).to be >= 0.4
       end
     end
 
@@ -421,8 +441,6 @@ RSpec.describe 'Page' do
 
   describe 'Page.waitForFrame' do
     it 'should work' do
-      pending 'Page.waitForFrame not implemented'
-
       with_test_state do |page:, server:, **|
         page.goto(server.empty_page)
 
@@ -431,6 +449,36 @@ RSpec.describe 'Page' do
         end
 
         expect(frame.url).to include('/frame.html')
+      end
+    end
+
+    it "matches an attached frame by URL and finds it again after navigation" do
+      with_test_state do |page:, server:, **|
+        page.goto(server.empty_page)
+        url = "#{server.prefix}/title.html"
+        frame = page.wait_for_frame(url, timeout: 3000) do
+          page.evaluate(<<~JS, url)
+            src => new Promise(resolve => {
+              const frame = document.createElement('iframe');
+              frame.id = 'frame2';
+              frame.src = src;
+              frame.onload = () => resolve();
+              document.body.appendChild(frame);
+            })
+          JS
+        end
+        expect(frame.parent_frame).to equal(page.main_frame)
+        expect(page.wait_for_frame(url)).to equal(frame)
+      end
+    end
+
+    it "cancels a pending frame wait" do
+      with_test_state do |page:, server:, **|
+        page.goto(server.empty_page)
+        signal = Puppeteer::Bidi::AbortSignal.new
+        task = Async { page.wait_for_frame(->(frame) { frame.url.end_with?("/title.html") }, signal: signal) }
+        signal.abort
+        expect { task.wait }.to raise_error(Puppeteer::Bidi::AbortError, /aborted/)
       end
     end
   end
@@ -713,8 +761,6 @@ RSpec.describe 'Page' do
 
   describe 'Page.Events.PageError' do
     it 'should fire' do
-      pending 'Page.on("pageerror") not implemented'
-
       with_test_state do |page:, server:, **|
         error = nil
         page.once(:pageerror) { |e| error = e }
@@ -723,6 +769,7 @@ RSpec.describe 'Page' do
 
         expect(error).not_to be_nil
         expect(error.message).to include('Fancy')
+        expect(error.backtrace.last).to include("error.html:3:1")
       end
     end
   end
@@ -1197,19 +1244,15 @@ RSpec.describe 'Page' do
 
   describe 'Page.addStyleTag' do
     it 'should throw an error if no options are provided' do
-      pending 'Page.addStyleTag not implemented'
-
       with_test_state do |page:, server:, **|
         page.goto(server.empty_page)
         expect {
           page.add_style_tag
-        }.to raise_error(/Provide an object/)
+        }.to raise_error("Exactly one of \x60url\x60, \x60path\x60, or \x60content\x60 must be specified.")
       end
     end
 
     it 'should work with a url' do
-      pending 'Page.addStyleTag not implemented'
-
       with_test_state do |page:, server:, **|
         page.goto(server.empty_page)
         style = page.add_style_tag(url: "#{server.prefix}/injectedstyle.css")
@@ -1220,19 +1263,15 @@ RSpec.describe 'Page' do
     end
 
     it 'should throw if loading from url fails' do
-      pending 'Page.addStyleTag not implemented'
-
       with_test_state do |page:, server:, **|
         page.goto(server.empty_page)
         expect {
           page.add_style_tag(url: "#{server.prefix}/nonexistfile.css")
-        }.to raise_error(/Loading style from/)
+        }.to raise_error(/Could not load style/)
       end
     end
 
     it 'should work with a path' do
-      pending 'Page.addStyleTag not implemented'
-
       with_test_state do |page:, server:, **|
         page.goto(server.empty_page)
         page.add_style_tag(path: File.join(__dir__, '../assets/injectedstyle.css'))
@@ -1241,21 +1280,30 @@ RSpec.describe 'Page' do
       end
     end
 
-    it 'should include sourcemap when path is provided' do
-      pending 'Page.addStyleTag not implemented'
+    it "should work with a path when the options are reused" do
+      with_test_state do |page:, server:, **|
+        page.goto(server.empty_page)
+        options = { path: File.join(__dir__, "../assets/injectedstyle.css") }
+        page.add_style_tag(**options).dispose
+        handle = page.add_style_tag(**options)
+        expect(handle.as_element).not_to be_nil
+        expect(options.keys).to eq([:path])
+      ensure
+        handle&.dispose
+      end
+    end
 
+    it 'should include sourcemap when path is provided' do
       with_test_state do |page:, server:, **|
         page.goto(server.empty_page)
         page.add_style_tag(path: File.join(__dir__, '../assets/injectedstyle.css'))
 
-        result = page.evaluate('() => Array.from(document.styleSheets).pop().href')
-        expect(result).to include('injectedstyle.css')
+        result = page.eval_on_selector('style', 'style => style.innerHTML')
+        expect(result).to include('assets/injectedstyle.css')
       end
     end
 
     it 'should work with content' do
-      pending 'Page.addStyleTag not implemented'
-
       with_test_state do |page:, server:, **|
         page.goto(server.empty_page)
         page.add_style_tag(content: 'body { background-color: green; }')
@@ -1265,24 +1313,20 @@ RSpec.describe 'Page' do
     end
 
     it 'should throw when added with content to the CSP page' do
-      pending 'Page.addStyleTag not implemented'
-
       with_test_state do |page:, server:, **|
         page.goto("#{server.prefix}/csp.html")
         expect {
           page.add_style_tag(content: 'body { background-color: green; }')
-        }.to raise_error(/Content Security Policy/)
+        }.to raise_error(/Could not load style/)
       end
     end
 
     it 'should throw when added with url to the CSP page' do
-      pending 'Page.addStyleTag not implemented'
-
       with_test_state do |page:, server:, **|
         page.goto("#{server.prefix}/csp.html")
         expect {
           page.add_style_tag(url: "#{server.cross_process_prefix}/injectedstyle.css")
-        }.to raise_error(/Content Security Policy/)
+        }.to raise_error(/Could not load style/)
       end
     end
   end
@@ -1409,25 +1453,38 @@ RSpec.describe 'Page' do
     end
   end
 
-  describe 'Page.setCacheEnabled' do
-    it 'should enable or disable the cache based on the state passed' do
-      pending 'Page.setCacheEnabled not implemented'
+  describe "Page.setCacheEnabled" do
+    def reload_headers(page, server)
+      request = Async { server.wait_for_request("/cached/one-style.html") }
+      page.reload
+      request.wait.headers
+    end
 
+    it "enables or disables cache based on the state passed" do
       with_test_state do |page:, server:, **|
         page.goto("#{server.prefix}/cached/one-style.html")
-        # First request
-        request1 = nil
-        page.on(:request) { |req| request1 = req }
-        page.reload
-
+        expect(reload_headers(page, server)["if-modified-since"]).not_to be_nil
         page.set_cache_enabled(false)
+        expect(reload_headers(page, server)["if-modified-since"]).to be_nil
+      end
+    end
 
-        request2 = nil
-        page.on(:request) { |req| request2 = req }
-        page.reload
+    it "enables the cache when called without arguments" do
+      with_test_state do |page:, server:, **|
+        page.set_cache_enabled(false)
+        page.set_cache_enabled
+        page.goto("#{server.prefix}/cached/one-style.html")
+        expect(reload_headers(page, server)["if-modified-since"]).not_to be_nil
+      end
+    end
 
-        expect(request1['fromCache']).to be true
-        expect(request2['fromCache']).to be false
+    it "stays disabled when toggling request interception" do
+      with_test_state do |page:, server:, **|
+        page.set_cache_enabled(false)
+        page.set_request_interception(true)
+        page.set_request_interception(false)
+        page.goto("#{server.prefix}/cached/one-style.html")
+        expect(reload_headers(page, server)["if-modified-since"]).to be_nil
       end
     end
   end

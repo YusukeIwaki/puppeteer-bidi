@@ -186,7 +186,7 @@ module Puppeteer
           end
 
           # Listen for realm creation (this realm)
-          session.on('script.realmCreated') do |info|
+          listen(session, 'script.realmCreated') do |info|
             next unless info['type'] == 'window'
             next unless info['context'] == @browsing_context.id
             next unless info['sandbox'] == @sandbox
@@ -199,7 +199,7 @@ module Puppeteer
           end
 
           # Listen for dedicated worker creation
-          session.on('script.realmCreated') do |info|
+          listen(session, 'script.realmCreated') do |info|
             next unless info['type'] == 'dedicated-worker'
             next unless info['owners']&.include?(@id)
 
@@ -238,6 +238,7 @@ module Puppeteer
         def initialize(owner, id, origin)
           super(id, origin)
           @owners = Set.new([owner])
+          listen(owner, :destroyed) { dispose }
           @workers = {}
         end
 
@@ -245,20 +246,24 @@ module Puppeteer
 
         def session
           # Get session from any owner
-          @owners.first.session
+          @owners.first.send(:session)
         end
 
         private
 
         def initialize_realm
+          listen(session, "log.entryAdded") do |entry|
+            emit(:log, entry) if entry.dig("source", "realm") == @id
+          end
+
           # Listen for realm destruction
-          session.on('script.realmDestroyed') do |info|
+          listen(session, 'script.realmDestroyed') do |info|
             next unless info['realm'] == @id
             dispose_realm('Realm already destroyed.')
           end
 
           # Listen for nested dedicated worker creation
-          session.on('script.realmCreated') do |info|
+          listen(session, 'script.realmCreated') do |info|
             next unless info['type'] == 'dedicated-worker'
             next unless info['owners']&.include?(@id)
 
@@ -310,13 +315,13 @@ module Puppeteer
 
         def initialize_realm
           # Listen for realm destruction
-          session.on('script.realmDestroyed') do |info|
+          listen(session, 'script.realmDestroyed') do |info|
             next unless info['realm'] == @id
             dispose_realm('Realm already destroyed.')
           end
 
           # Listen for dedicated worker creation
-          session.on('script.realmCreated') do |info|
+          listen(session, 'script.realmCreated') do |info|
             next unless info['type'] == 'dedicated-worker'
             next unless info['owners']&.include?(@id)
 

@@ -270,8 +270,30 @@ RSpec.describe 'BrowserContext cookies' do
           expect(context.cookies.length).to eq(2)
           context.delete_matching_cookies(filter)
           cookies = context.cookies
+          if filter.key?(:partitionKey) && !is_chrome
+            # Firefox does not expose the partition. Never delete an unpartitioned
+            # cookie when the caller explicitly requested a partition.
+            expect(cookies.map { |cookie| cookie["name"] }).to contain_exactly("cookie1", "cookie2")
+          else
+            expect(cookies.length).to eq(1)
+            expect(cookies[0]["name"]).to eq("cookie2")
+          end
+        end
+      end
+    end
+
+    [{ url: "https://example.test/test" }, { domain: "example.test" }, { path: "/test" }].each do |filter|
+      it "only deletes same-name cookies matching #{filter}" do
+        with_cookie_state do |page:, context:, server:, **|
+          page.goto(server.empty_page)
+          cookie = { name: "cookie1", value: "secret", expires: -1, httpOnly: false, secure: true }
+          context.set_cookie(cookie.merge(domain: "example.test", path: "/test"),
+                             cookie.merge(domain: "other.test", path: "/other"))
+          expect(context.cookies.length).to eq(2)
+          context.delete_matching_cookies(filter.merge(name: "cookie1"))
+          cookies = context.cookies
           expect(cookies.length).to eq(1)
-          expect(cookies[0]['name']).to eq('cookie2')
+          expect(cookies.first["domain"]).to eq("other.test")
         end
       end
     end
