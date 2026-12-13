@@ -2,6 +2,7 @@
 # rbs_inline: enabled
 
 require "base64"
+require "protocol/http/request"
 
 module Puppeteer
   module Bidi
@@ -152,6 +153,7 @@ module Puppeteer
           handled: false,
           handlers: [],
           resolution_state: { action: InterceptResolutionAction::NONE },
+          payload_priorities: {},
           request_overrides: {},
           response: nil,
           abort_reason: nil,
@@ -197,6 +199,32 @@ module Puppeteer
       # @rbs return: String? -- POST body fetched from browser
       def fetch_post_data
         @request.fetch_post_data.wait
+      end
+
+      # @rbs return: String? -- Raw body, if available
+      def content
+        @request.request_content.wait
+      rescue StandardError => error
+        @debug_error&.call(error.full_message)
+        nil
+      end
+
+      # @rbs return: Page
+      def page
+        @frame.page
+      end
+
+      # @rbs return: void
+      def worker
+        raise UnsupportedOperationError, "Not available in WebDriver BiDi"
+      end
+
+      # @rbs return: Protocol::HTTP::Request
+      def as_fetch_request
+        uri = URI.parse(url)
+        fields = headers.reject { |name, _| name.start_with?(":") }
+        body = content if !%w[GET HEAD].include?(method) && has_post_data?
+        Protocol::HTTP::Request[method, uri.request_uri, fields, body, scheme: uri.scheme, authority: uri.authority]
       end
 
       # @rbs return: String -- Resource type
@@ -251,7 +279,7 @@ module Puppeteer
 
       # @rbs return: Hash[Symbol, untyped] -- Interception resolution state
       def intercept_resolution_state
-        return { action: InterceptResolutionAction::DISABLED } unless @request.blocked?
+        return { action: InterceptResolutionAction::DISABLED } unless @request.blocked? || @interception[:handled]
 
         if !@interception[:enabled]
           return { action: InterceptResolutionAction::DISABLED }
@@ -314,11 +342,17 @@ module Puppeteer
         verify_interception
         return unless can_be_intercepted?
 
+        headers = value_for_key(overrides, :headers, "headers")
+        if headers
+          key = overrides.key?(:headers) ? :headers : "headers"
+          overrides = overrides.merge(key => HTTPUtils.header_fields(headers, combine: true))
+        end
+
         if priority.nil?
           return _continue(overrides)
         end
 
-        @interception[:request_overrides] = overrides
+        claim_payload(:request_overrides, overrides, priority)
         if @interception[:resolution_state][:priority].nil? || priority > @interception[:resolution_state][:priority]
           @interception[:resolution_state] = { action: InterceptResolutionAction::CONTINUE, priority: priority }
           return
@@ -339,11 +373,17 @@ module Puppeteer
         verify_interception
         return unless can_be_intercepted?
 
+        headers = value_for_key(response, :headers, "headers")
+        if headers
+          key = response.key?(:headers) ? :headers : "headers"
+          response = response.merge(key => HTTPUtils.header_fields(headers, combine: false))
+        end
+
         if priority.nil?
           return _respond(response)
         end
 
-        @interception[:response] = response
+        claim_payload(:response, response, priority)
         if @interception[:resolution_state][:priority].nil? || priority > @interception[:resolution_state][:priority]
           @interception[:resolution_state] = { action: InterceptResolutionAction::RESPOND, priority: priority }
           return
@@ -369,7 +409,7 @@ module Puppeteer
           return _abort(error_reason)
         end
 
-        @interception[:abort_reason] = error_reason
+        claim_payload(:abort_reason, error_reason, priority)
         if @interception[:resolution_state][:priority].nil? || priority >= @interception[:resolution_state][:priority]
           @interception[:resolution_state] = { action: InterceptResolutionAction::ABORT, priority: priority }
         end
@@ -391,6 +431,14 @@ module Puppeteer
       end
 
       private
+
+      def claim_payload(key, value, priority)
+        priorities = @interception[:payload_priorities]
+        return if priorities.key?(key) && priorities[key] > priority
+
+        priorities[key] = priority
+        @interception[key] = value
+      end
 
       def initialize_request
         @request.on(:redirect) do |redirect_request|
@@ -468,7 +516,7 @@ module Puppeteer
           @request.fail_request.wait
         rescue => error
           @interception[:handled] = false
-          raise error
+          self.class.handle_interception_error(error, @logger, @logger_explicit)
         end
       end
 
@@ -484,6 +532,7 @@ module Puppeteer
 
         content_type = value_for_key(response, :contentType, "contentType")
         if content_type
+          headers.reject! { |header| header["name"] == "content-type" }
           headers << {
             "name" => "content-type",
             "value" => { "type" => "string", "value" => content_type.to_s },
@@ -502,13 +551,13 @@ module Puppeteer
         begin
           @request.provide_response(
             status_code: status,
-            reason_phrase: STATUS_TEXTS[status.to_s],
+            reason_phrase: STATUS_TEXTS.fetch(status.to_s, "Unknown"),
             headers: headers.empty? ? nil : headers,
             body: parsed_body ? { type: "base64", value: parsed_body[:base64] } : nil,
           ).wait
         rescue => error
           @interception[:handled] = false
-          raise error
+          self.class.handle_interception_error(error, @logger, @logger_explicit)
         end
       end
 
@@ -527,6 +576,8 @@ module Puppeteer
         else
           @request.continue_with_auth(action: "cancel").wait
         end
+      rescue StandardError => error
+        @debug_error&.call(error.full_message)
       end
 
       def body_override(post_data)

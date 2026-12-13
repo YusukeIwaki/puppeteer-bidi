@@ -45,6 +45,9 @@ module Puppeteer
       # @rbs &block: ((JSHandle) -> void)? -- Optional block called with result
       # @rbs return: JSHandle -- Handle to the truthy result
       def wait_for_function(page_function, options = {}, *args, &block)
+        if (signal = options[:signal])
+          return signal.run { wait_for_function(page_function, options.except(:signal), *args, &block) }
+        end
         ensure_environment_active!
 
         polling = options[:polling] || 'raf'
@@ -59,11 +62,13 @@ module Puppeteer
           root: options[:root]
         }
 
-        result = WaitTask.new(self, wait_task_options, page_function, *args).result
-
-        Async(&block).wait if block
-
-        result.wait
+        task = WaitTask.new(self, wait_task_options, page_function, *args)
+        begin
+          Async(&block).wait if block
+          task.result.wait
+        ensure
+          task.terminate unless task.result.resolved?
+        end
       end
 
       # Dispose this realm
@@ -191,9 +196,22 @@ module Puppeteer
       # Get the Puppeteer utility handle
       # @rbs return: JSHandle -- Puppeteer utility handle
       def puppeteer_util
+        scripts = QueryHandler.instance.scripts
+        unless @custom_scripts.equal?(scripts)
+          reset_puppeteer_util_handle! if @puppeteer_util_handle
+          @custom_scripts = scripts
+        end
         return @puppeteer_util_handle if @puppeteer_util_handle
 
-        script = "(function() { const module = { exports: {} }; #{PUPPETEER_INJECTED_SOURCE}; return module.exports.default; })()"
+        script = <<~JS
+          (function() {
+            const module = { exports: {} };
+            #{PUPPETEER_INJECTED_SOURCE};
+            const util = module.exports.default;
+            #{scripts.values.join("\n")}
+            return util;
+          })()
+        JS
         @puppeteer_util_handle = evaluate_handle(script)
       end
 

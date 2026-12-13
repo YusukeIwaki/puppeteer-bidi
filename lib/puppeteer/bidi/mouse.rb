@@ -17,8 +17,8 @@ module Puppeteer
       # @rbs return: void
       def initialize(browsing_context)
         @browsing_context = browsing_context
-        @x = 0
-        @y = 0
+        @position = [0, 0]
+        @pending_positions = []
       end
 
       # Move mouse to coordinates
@@ -27,11 +27,8 @@ module Puppeteer
       # @rbs steps: Integer -- Number of intermediate steps (for smooth movement)
       # @rbs return: void
       def move(x, y, steps: 1)
-        from_x = @x
-        from_y = @y
-
-        @x = x
-        @y = y
+        from_x, from_y = position
+        x, y = x.round, y.round
 
         actions = []
         (1..steps).each do |step|
@@ -46,7 +43,7 @@ module Puppeteer
           }
         end
 
-        perform_actions(actions)
+        with_position(x, y) { perform_actions(actions) }
       end
 
       # Press mouse button down
@@ -79,20 +76,8 @@ module Puppeteer
       # @rbs delay: Numeric? -- Delay between down and up in milliseconds
       # @rbs return: void
       def click(x, y, button: LEFT, count: 1, delay: nil)
-        actions = []
-
-        # Move to coordinates
-        if @x != x || @y != y
-          actions << {
-            type: 'pointerMove',
-            x: x.to_i,
-            y: y.to_i,
-            origin: 'viewport'  # BiDi expects string, not hash
-          }
-        end
-
-        @x = x
-        @y = y
+        x, y = x.round, y.round
+        actions = [{ type: "pointerMove", x: x, y: y, origin: "viewport" }]
 
         bidi_button = button_to_bidi(button)
 
@@ -116,7 +101,7 @@ module Puppeteer
           }
         end
 
-        perform_actions(actions)
+        with_position(x, y) { perform_actions(actions) }
       end
 
       # Scroll using mouse wheel
@@ -131,8 +116,8 @@ module Puppeteer
             actions: [
               {
                 type: 'scroll',
-                x: @x.to_i,
-                y: @y.to_i,
+                x: position.first,
+                y: position.last,
                 deltaX: delta_x.to_i,
                 deltaY: delta_y.to_i
               }
@@ -145,12 +130,32 @@ module Puppeteer
       # Resets position to origin and releases all pressed buttons
       # @rbs return: void
       def reset
-        @x = 0
-        @y = 0
-        @browsing_context.release_actions.wait
+        with_position(0, 0) { @browsing_context.release_actions.wait }
+        @dragging = false
+      end
+
+      attr_writer :dragging
+
+      def dragging?
+        !!@dragging
       end
 
       private
+
+      def position
+        @pending_positions.last || @position
+      end
+
+      # Parallel commands observe tentative positions. Roll back only the failed command.
+      def with_position(x, y, &block)
+        update = [x, y]
+        @pending_positions << update
+        result = block.call
+        @position = update
+        result
+      ensure
+        @pending_positions.delete_if { |pending| pending.equal?(update) }
+      end
 
       # Convert mouse button name to BiDi button number
       # @rbs button: String -- Mouse button name

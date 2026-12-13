@@ -5,10 +5,10 @@ require "spec_helper"
 RSpec.describe "Puppeteer injected source" do
   subject(:source) { Puppeteer::Bidi::PUPPETEER_INJECTED_SOURCE }
 
-  it "is generated from puppeteer-core 25.10.0" do
+  it "is generated from puppeteer-core 26.1.0" do
     header = File.read(File.join(__dir__, "..", "lib", "puppeteer", "bidi", "injected_source.rb"))
 
-    expect(header).to include("puppeteer-core@25.10.0")
+    expect(header).to include("puppeteer-core@26.1.0")
   end
 
   it "provides the MutationPoller lifecycle" do

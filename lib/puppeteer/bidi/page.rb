@@ -14,8 +14,8 @@ module Puppeteer
       UNIT_TO_PIXELS = {
         "px" => 1,
         "in" => 96,
-        "cm" => 37.8,
-        "mm" => 3.78
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4
       }.freeze
       PAPER_FORMATS = {
         "letter" => {
@@ -80,6 +80,9 @@ module Puppeteer
         @browsing_context = browsing_context
         @timeout_settings = TimeoutSettings.new
         @emitter = Core::EventEmitter.new
+        @pending_requests = Hash.new(0)
+        @inflight_requests = 0
+        @workers = []
         @file_chooser_waiters = []
         @request_interception_semaphore = Async::Semaphore.new(1)
         @request_handlers = begin
@@ -90,6 +93,22 @@ module Puppeteer
         @request_interception = nil
         @auth_interception = nil
         @credentials = nil
+      end
+
+      # @rbs return: Array[WebWorker]
+      def workers
+        @workers.dup
+      end
+
+      # @api private
+      def add_worker(worker)
+        @workers << worker
+        emit(:workercreated, worker)
+      end
+
+      # @api private
+      def remove_worker(worker)
+        emit(:workerdestroyed, worker) if @workers.delete(worker)
       end
 
       # Event emitter delegation methods
@@ -110,7 +129,8 @@ module Puppeteer
       # @rbs &block: (untyped) -> void -- Event handler
       # @rbs return: Page -- This page
       def once(event, &block)
-        @emitter.once(event, &block)
+        listener = event.to_sym == :request ? request_listener_for(block) : block
+        @emitter.once(event, &listener)
         self
       end
 
@@ -121,11 +141,7 @@ module Puppeteer
       def off(event, &block)
         if event.to_sym == :request && block
           # WeakMap#delete was added in Ruby 3.3, so we need to handle older versions
-          wrapper = if @request_handlers.respond_to?(:delete)
-                      @request_handlers.delete(block)
-                    else
-                      @request_handlers[block]
-                    end
+          wrapper = @request_handlers[block]
           @emitter.off(event, &(wrapper || block))
         else
           @emitter.off(event, &block)
@@ -138,7 +154,11 @@ module Puppeteer
       # @rbs data: untyped -- Event data
       # @rbs return: void
       def emit(event, data = nil)
+        track_network_event(event, data)
         @emitter.emit(event, data)
+        if %i[console request response requestfinished requestfailed requestservedfromcache].include?(event)
+          @browser_context.emit_page_event(event, data)
+        end
       end
 
       # @rbs return: bool -- Whether any network interception is enabled
@@ -159,10 +179,19 @@ module Puppeteer
       # @rbs wait_until: String -- When to consider navigation complete ('load', 'domcontentloaded')
       # @rbs timeout: Numeric? -- Navigation timeout in ms (0 for infinite)
       # @rbs return: HTTPResponse? -- Main response
-      def goto(url, wait_until: 'load', timeout: nil)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def goto(url, wait_until: 'load', timeout: nil, signal: nil)
         assert_not_closed
 
-        main_frame.goto(url, wait_until: wait_until, timeout: timeout)
+        main_frame.goto(url, wait_until: wait_until, timeout: timeout, signal: signal)
+      end
+
+      # @rbs url: String? -- Stylesheet URL
+      # @rbs path: String? -- Local CSS path
+      # @rbs content: String? -- Inline CSS
+      # @rbs return: ElementHandle
+      def add_style_tag(url: nil, path: nil, content: nil)
+        main_frame.add_style_tag(url: url, path: path, content: content)
       end
 
       # Set page content
@@ -170,8 +199,9 @@ module Puppeteer
       # @rbs wait_until: String | Array[String] -- Lifecycle events to wait for ('load', 'domcontentloaded')
       # @rbs timeout: Numeric? -- Timeout in ms (0 for infinite)
       # @rbs return: void
-      def set_content(html, wait_until: 'load', timeout: nil)
-        main_frame.set_content(html, wait_until: wait_until, timeout: timeout)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def set_content(html, wait_until: 'load', timeout: nil, signal: nil)
+        main_frame.set_content(html, wait_until: wait_until, timeout: timeout, signal: signal)
       end
 
       # Take a screenshot
@@ -182,6 +212,12 @@ module Puppeteer
       # @rbs capture_beyond_viewport: bool -- Capture beyond viewport
       # @rbs return: String -- Base64-encoded image data
       def screenshot(path: nil, type: 'png', full_page: false, clip: nil, capture_beyond_viewport: true)
+        browser_context.browser.screenshot_lock.synchronize do
+          capture_page_screenshot(path, type, full_page, clip, capture_beyond_viewport)
+        end
+      end
+
+      def capture_page_screenshot(path, type, full_page, clip, capture_beyond_viewport)
         assert_not_closed
 
         options = {
@@ -326,6 +362,8 @@ module Puppeteer
         data
       end
 
+      private :capture_page_screenshot
+
       # Generate a PDF of the page.
       # @rbs path: String? -- File path to save PDF
       # @rbs scale: Numeric? -- Scale of the webpage rendering
@@ -391,19 +429,20 @@ module Puppeteer
 
         parsed = parse_pdf_options(options, "cm")
         ranges = parsed[:page_ranges]
-        page_ranges = ranges && !ranges.empty? ? ranges.split(", ") : []
+        page_ranges = ranges.to_s.split(",").map(&:strip)
 
-        # Wait for fonts to load
-        begin
+        if parsed[:wait_for_fonts]
           if timeout_ms == 0
             main_frame.isolated_realm.evaluate("() => document.fonts.ready")
           else
-            AsyncUtils.async_timeout(timeout_ms, -> do
-              main_frame.isolated_realm.evaluate("() => document.fonts.ready")
-            end).wait
+            begin
+              AsyncUtils.async_timeout(timeout_ms, -> do
+                main_frame.isolated_realm.evaluate("() => document.fonts.ready")
+              end).wait
+            rescue Async::TimeoutError
+              raise TimeoutError, "Timed out after waiting #{timeout_ms}ms"
+            end
           end
-        rescue Async::TimeoutError
-          raise TimeoutError, "Timed out after waiting #{timeout_ms}ms"
         end
 
         print_options = {
@@ -482,7 +521,12 @@ module Puppeteer
         begin
           recording.start
         rescue => error
-          recording.stop
+          begin
+            stream&.close
+            recording.stop
+          rescue StandardError => stop_error
+            @logger&.call(Debug::ERROR)&.call(stop_error.full_message)
+          end
           raise error
         end
         recording.pipe(stream) if stream
@@ -561,9 +605,10 @@ module Puppeteer
       # @rbs count: Integer -- Number of clicks
       # @rbs delay: Numeric? -- Delay between clicks in ms
       # @rbs offset: Hash[Symbol, Numeric]? -- Click offset from element center
+      # @rbs check_coverage: bool -- Check for an obstruction at the click point
       # @rbs return: void
-      def click(selector, button: Mouse::LEFT, count: 1, delay: nil, offset: nil)
-        main_frame.click(selector, button: button, count: count, delay: delay, offset: offset)
+      def click(selector, button: Mouse::LEFT, count: 1, delay: nil, offset: nil, check_coverage: true)
+        main_frame.click(selector, button: button, count: count, delay: delay, offset: offset, check_coverage: check_coverage)
       end
 
       # Type text into an element matching the selector
@@ -645,9 +690,9 @@ module Puppeteer
       # Close the page
       # @rbs return: void
       def close
-        return if closed?
-
-        @browsing_context.close.wait
+        browser_context.browser.screenshot_lock.synchronize do
+          @browsing_context.close.wait unless closed?
+        end
       end
 
       # Check if page is closed
@@ -673,13 +718,16 @@ module Puppeteer
       # @rbs wait_until: String | Array[String] -- When to consider navigation complete
       # @rbs ignore_cache: bool -- Whether to ignore the browser cache
       # @rbs return: HTTPResponse? -- Response or nil
-      def reload(timeout: nil, wait_until: 'load', ignore_cache: false)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def reload(timeout: nil, wait_until: 'load', ignore_cache: false, signal: nil)
+        return signal.run { reload(timeout: timeout, wait_until: wait_until, ignore_cache: ignore_cache) } if signal
+
         assert_not_closed
 
         reload_options = {}
         reload_options[:ignoreCache] = true if ignore_cache
 
-        wait_for_navigation(timeout: timeout, wait_until: wait_until) do
+        main_frame.wait_for_navigation(timeout: timeout, wait_until: wait_until, ignore_same_document: true) do
           @browsing_context.reload(**reload_options).wait
         end
       end
@@ -703,10 +751,7 @@ module Puppeteer
       def set_extra_http_headers(headers)
         assert_not_closed
 
-        normalized = {}
-        headers.each do |key, value|
-          normalized[key.to_s] = value.to_s
-        end
+        normalized = HTTPUtils.header_fields(headers, combine: true)
         @browsing_context.set_extra_http_headers(normalized).wait
       end
 
@@ -728,7 +773,7 @@ module Puppeteer
       # Enable or disable cache.
       # @rbs enabled: bool -- Whether to enable cache
       # @rbs return: void
-      def set_cache_enabled(enabled)
+      def set_cache_enabled(enabled = true)
         assert_not_closed
 
         @browsing_context.set_cache_behavior(enabled ? "default" : "bypass").wait
@@ -780,6 +825,57 @@ module Puppeteer
         collect_frames(main_frame)
       end
 
+      # @rbs url_or_predicate: String | ^(Frame) -> untyped
+      # @rbs timeout: Numeric?
+      # @rbs signal: AbortSignal?
+      # @rbs &block: ?() -> untyped
+      # @rbs return: Frame
+      def wait_for_frame(url_or_predicate, timeout: nil, signal: nil, &block)
+        return signal.run { wait_for_frame(url_or_predicate, timeout: timeout, &block) } if signal
+
+        assert_not_closed
+        timeout_ms = timeout || @timeout_settings.timeout
+        predicate = url_or_predicate.is_a?(String) ? ->(frame) { frame.url == url_or_predicate } : url_or_predicate
+        result = Async::Promise.new
+        checks = Async::Barrier.new
+        listener = proc do |frame|
+          next if result.resolved?
+
+          checks.async do
+            match = AsyncUtils.await(predicate.call(frame))
+            result.resolve(frame) if match && !result.resolved?
+          rescue StandardError => error
+            result.reject(error) unless result.resolved?
+          end
+        end
+        closed = proc { result.reject(PageClosedError.new) unless result.resolved? }
+
+        begin
+          on(:frameattached, &listener)
+          on(:framenavigated, &listener)
+          @browsing_context.once(:closed, &closed)
+          AsyncUtils.async_timeout(timeout_ms, -> do
+            frames.each(&listener)
+            block&.call
+            result.wait
+          end).wait
+        rescue Async::TimeoutError
+          raise TimeoutError, "Timed out after waiting #{timeout_ms}ms"
+        ensure
+          off(:frameattached, &listener)
+          off(:framenavigated, &listener)
+          @browsing_context.off(:closed, &closed)
+          checks.stop
+        end
+      end
+
+      # @rbs timeout: Numeric?
+      # @rbs signal: AbortSignal?
+      # @rbs return: DeviceRequestPrompt
+      def wait_for_device_prompt(timeout: nil, signal: nil)
+        main_frame.wait_for_device_prompt(timeout: timeout, signal: signal)
+      end
+
       # Get the mouse instance
       # @rbs return: Mouse -- Mouse instance
       def mouse
@@ -809,8 +905,9 @@ module Puppeteer
       # @rbs timeout: Numeric? -- Wait timeout in ms
       # @rbs &block: ((ElementHandle?) -> void)? -- Optional block called with element
       # @rbs return: ElementHandle? -- Element or nil if hidden
-      def wait_for_selector(selector, visible: nil, hidden: nil, timeout: nil, &block)
-        main_frame.wait_for_selector(selector, visible: visible, hidden: hidden, timeout: timeout, &block)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def wait_for_selector(selector, visible: nil, hidden: nil, timeout: nil, signal: nil, &block)
+        main_frame.wait_for_selector(selector, visible: visible, hidden: hidden, timeout: timeout, signal: signal, &block)
       end
 
       # Set the default timeout for waiting operations (e.g., waitForFunction).
@@ -860,8 +957,9 @@ module Puppeteer
       # @rbs wait_until: String -- When to consider navigation complete
       # @rbs &block: (-> void)? -- Optional block to trigger navigation
       # @rbs return: HTTPResponse? -- Response or nil
-      def wait_for_navigation(timeout: nil, wait_until: 'load', &block)
-        main_frame.wait_for_navigation(timeout: timeout, wait_until: wait_until, &block)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def wait_for_navigation(timeout: nil, wait_until: 'load', signal: nil, &block)
+        main_frame.wait_for_navigation(timeout: timeout, wait_until: wait_until, signal: signal, &block)
       end
 
       # Wait for a request that matches a URL or predicate.
@@ -869,7 +967,10 @@ module Puppeteer
       # @rbs timeout: Numeric? -- Timeout in ms (0 for infinite)
       # @rbs &block: (-> void)? -- Optional block to trigger the request
       # @rbs return: HTTPRequest
-      def wait_for_request(url_or_predicate, timeout: nil, &block)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def wait_for_request(url_or_predicate, timeout: nil, signal: nil, &block)
+        return signal.run { wait_for_request(url_or_predicate, timeout: timeout, &block) } if signal
+
         assert_not_closed
 
         timeout_ms = timeout || @timeout_settings.timeout
@@ -912,7 +1013,10 @@ module Puppeteer
       # @rbs timeout: Numeric? -- Timeout in ms (0 for infinite)
       # @rbs &block: (-> void)? -- Optional block to trigger the response
       # @rbs return: HTTPResponse
-      def wait_for_response(url_or_predicate, timeout: nil, &block)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def wait_for_response(url_or_predicate, timeout: nil, signal: nil, &block)
+        return signal.run { wait_for_response(url_or_predicate, timeout: timeout, &block) } if signal
+
         assert_not_closed
 
         timeout_ms = timeout || @timeout_settings.timeout
@@ -1074,7 +1178,10 @@ module Puppeteer
       # @rbs timeout: Numeric? -- Wait timeout in ms (0 for infinite)
       # @rbs &block: (-> void)? -- Optional block to trigger file chooser
       # @rbs return: FileChooser -- File chooser instance
-      def wait_for_file_chooser(timeout: nil, &block)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def wait_for_file_chooser(timeout: nil, signal: nil, &block)
+        return signal.run { wait_for_file_chooser(timeout: timeout, &block) } if signal
+
         assert_not_closed
 
         # Use provided timeout, or default timeout, treating 0 as infinite
@@ -1135,7 +1242,15 @@ module Puppeteer
       # @rbs timeout: Numeric? -- Wait timeout in ms (0 for infinite)
       # @rbs concurrency: Integer -- Max allowed inflight requests
       # @rbs return: void
-      def wait_for_network_idle(idle_time: 500, timeout: nil, concurrency: 0)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      # @rbs &block: ?() -> untyped
+      def wait_for_network_idle(idle_time: 500, timeout: nil, concurrency: 0, signal: nil, &block)
+        if signal
+          return signal.run do
+            wait_for_network_idle(idle_time: idle_time, timeout: timeout, concurrency: concurrency, &block)
+          end
+        end
+
         assert_not_closed
 
         timeout_ms = timeout || @timeout_settings.timeout
@@ -1143,24 +1258,21 @@ module Puppeteer
         idle_timer = nil
         idle_timer_mutex = Thread::Mutex.new
 
-        # Listener for inflight changes
-        inflight_listener = lambda do |data|
-          inflight = data[:inflight]
-
+        # Only a threshold crossing resets the idle period.
+        was_busy = nil
+        inflight_listener = lambda do |inflight|
           idle_timer_mutex.synchronize do
-            # Cancel existing timer if any
+            busy = inflight > concurrency
+            next if was_busy == busy
+
+            was_busy = busy
             idle_timer&.stop
+            idle_timer = nil
+            next if busy
 
-            # If inflight requests exceed concurrency, don't start timer
-            if inflight > concurrency
-              idle_timer = nil
-              return
-            end
-
-            # Start idle timer
             idle_timer = Async do |task|
               task.sleep(idle_time / 1000.0)
-              promise.resolve(nil)
+              promise.resolve(nil) unless promise.resolved?
             end
           end
         end
@@ -1172,26 +1284,14 @@ module Puppeteer
 
         begin
           # Register listeners
-          @browsing_context.on(:inflight_changed, &inflight_listener)
+          @emitter.on(:inflight_changed, &inflight_listener)
           @browsing_context.on(:closed, &close_listener)
+          inflight_listener.call(@inflight_requests)
 
-          # Check initial state - if already idle, start timer immediately
-          current_inflight = @browsing_context.inflight_requests
-          if current_inflight <= concurrency
-            idle_timer_mutex.synchronize do
-              idle_timer = Async do |task|
-                task.sleep(idle_time / 1000.0)
-                promise.resolve(nil)
-              end
-            end
-          end
-
-          # Wait with timeout
-          if timeout_ms == 0
+          AsyncUtils.async_timeout(timeout_ms, -> do
+            block&.call
             promise.wait
-          else
-            AsyncUtils.async_timeout(timeout_ms, promise).wait
-          end
+          end).wait
         rescue Async::TimeoutError
           raise TimeoutError, "Timed out after waiting #{timeout_ms}ms"
         ensure
@@ -1199,7 +1299,7 @@ module Puppeteer
           idle_timer_mutex.synchronize do
             idle_timer&.stop
           end
-          @browsing_context.off(:inflight_changed, &inflight_listener)
+          @emitter.off(:inflight_changed, &inflight_listener)
           @browsing_context.off(:closed, &close_listener)
         end
 
@@ -1282,8 +1382,15 @@ module Puppeteer
       # @rbs latitude: Numeric -- Latitude between -90 and 90
       # @rbs accuracy: Numeric? -- Non-negative accuracy value
       # @rbs return: void
-      def set_geolocation(longitude:, latitude:, accuracy: nil)
+      def set_geolocation(override = :coordinates, longitude: nil, latitude: nil, accuracy: nil)
         assert_not_closed
+
+        if override.nil?
+          return @browsing_context.set_geolocation_override(coordinates: nil).wait
+        end
+        unless override == :coordinates && longitude && latitude
+          raise ArgumentError, "Provide longitude and latitude, or nil to clear the override"
+        end
 
         if longitude < -180 || longitude > 180
           raise ArgumentError, "Invalid longitude \"#{longitude}\": precondition -180 <= LONGITUDE <= 180 failed."
@@ -1300,7 +1407,7 @@ module Puppeteer
           latitude: latitude,
           longitude: longitude
         }
-        coordinates[:accuracy] = accuracy unless accuracy.nil?
+        coordinates[:accuracy] = accuracy_value
 
         @browsing_context.set_geolocation_override(
           coordinates: coordinates
@@ -1351,7 +1458,7 @@ module Puppeteer
       # Get current viewport size
       # @rbs return: Hash[Symbol, Integer]? -- Viewport dimensions
       def viewport
-        @viewport
+        @viewport&.dup
       end
 
       alias viewport= set_viewport
@@ -1432,7 +1539,10 @@ module Puppeteer
       # @rbs wait_until: String -- When to consider navigation complete
       # @rbs timeout: Numeric? -- Navigation timeout in ms (0 for infinite)
       # @rbs return: HTTPResponse? -- Response or nil
-      def go_back(wait_until: 'load', timeout: nil)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def go_back(wait_until: 'load', timeout: nil, signal: nil)
+        return signal.run { go_back(wait_until: wait_until, timeout: timeout) } if signal
+
         go(-1, wait_until: wait_until, timeout: timeout)
       end
 
@@ -1440,11 +1550,37 @@ module Puppeteer
       # @rbs wait_until: String -- When to consider navigation complete
       # @rbs timeout: Numeric? -- Navigation timeout in ms (0 for infinite)
       # @rbs return: HTTPResponse? -- Response or nil
-      def go_forward(wait_until: 'load', timeout: nil)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def go_forward(wait_until: 'load', timeout: nil, signal: nil)
+        return signal.run { go_forward(wait_until: wait_until, timeout: timeout) } if signal
+
         go(1, wait_until: wait_until, timeout: timeout)
       end
 
       private
+
+      # Count all frames together. A response, failure or finish settles every
+      # outstanding request for that id, including retries during authentication.
+      def track_network_event(event, data)
+        case event
+        when :request
+          @pending_requests[data.id] += 1
+          @inflight_requests += 1
+        when :response, :requestfailed, :requestfinished
+          request = event == :response ? data.request : data
+          count = @pending_requests.delete(request.id)
+          return unless count
+
+          @inflight_requests -= count
+        when :close
+          @pending_requests.clear
+          @inflight_requests = 0
+          return
+        else
+          return
+        end
+        @emitter.emit(:inflight_changed, @inflight_requests)
+      end
 
       # Open the recording output file, honoring the overwrite flag and the
       # global symlink policy. With overwrite false, an existing file raises
@@ -1689,7 +1825,9 @@ module Puppeteer
         case arg
         when String
           JSON.generate(arg)
-        when Integer, Float
+        when Integer
+          arg.abs > (2**53 - 1) ? "#{arg}n" : arg.to_s
+        when Float
           arg.to_s
         when TrueClass, FalseClass
           arg.to_s
@@ -1735,8 +1873,7 @@ module Puppeteer
           wait_for_fonts: true
         }
 
-        width = 8.5
-        height = 11
+        width, height = PAPER_FORMATS.fetch("letter").fetch(length_unit).values_at(:width, :height)
         format = options[:format]
         if format
           format_key = format.to_s.downcase
@@ -1764,7 +1901,7 @@ module Puppeteer
           right: convert_print_parameter_to_length_unit(margin_options[:right], length_unit) || 0
         }
 
-        options[:tagged] = true if options[:outline]
+        options = options.merge(tagged: true) if options[:outline]
 
         defaults.merge(options).merge(
           width: width,

@@ -143,3 +143,13 @@ class SimpleDelegator
   def __getobj__: () -> untyped
   def __setobj__: (untyped) -> untyped
 end
+
+module Protocol
+  module HTTP
+    class Request
+    end
+
+    class Response
+    end
+  end
+end

@@ -6,10 +6,39 @@ require 'async/promise'
 
 module Puppeteer
   module Bidi
+    # Firefox only supplies the identifier when installing an extension.
+    class Extension
+      attr_reader :id, :path, :name, :version
+
+      def initialize(id, path)
+        raise ArgumentError, "Extension ID is required" if id.to_s.empty?
+
+        @id = id
+        @path = path
+        @name = @version = ""
+      end
+
+      def enabled?
+        true
+      end
+
+      def workers
+        raise UnsupportedOperationError
+      end
+
+      alias pages workers
+
+      def trigger_action(_page)
+        raise UnsupportedOperationError
+      end
+    end
+
     # Browser represents a browser instance with BiDi connection
     class Browser
+      PAGE_EVENTS = %i[console request response requestfinished requestfailed requestservedfromcache disconnected].freeze
       TARGET_EVENTS = %i[targetcreated targetchanged targetdestroyed].freeze
 
+      attr_reader :screenshot_lock #: Mutex
       attr_reader :connection #: Connection
       attr_reader :process #: untyped
       attr_reader :default_browser_context #: BrowserContext
@@ -22,7 +51,7 @@ module Puppeteer
       # @rbs ws_endpoint: String? -- WebSocket endpoint URL
       # @rbs accept_insecure_certs: bool -- Accept insecure certificates
       # @rbs return: Browser -- Browser instance
-      def self.create(connection:, launcher: nil, ws_endpoint: nil, accept_insecure_certs: false)
+      def self.create(connection:, launcher: nil, ws_endpoint: nil, accept_insecure_certs: false, download_behavior: nil)
         # Create a new BiDi session
         session = Core::Session.from(
           connection: connection,
@@ -35,8 +64,20 @@ module Puppeteer
           },
         ).wait
 
+        # Firefox may support only one of the two collector types.
+        %w[request response].each do |type|
+          session.async_send_command("network.addDataCollector", {
+            dataTypes: [type], maxEncodedDataSize: 20_000_000,
+          }).wait
+        rescue Connection::ProtocolError => error
+          connection.logger&.call(Debug::ERROR)&.call(error)
+        end
+
         core_browser = Core::Browser.from(session).wait
         session.browser = core_browser
+        if download_behavior
+          core_browser.set_download_behavior(download_behavior, Core::UserContext::DEFAULT).wait
+        end
 
         new(
           connection: connection,
@@ -63,11 +104,13 @@ module Puppeteer
         @core_browser = core_browser
         @session = session
         @ws_endpoint = ws_endpoint
+        @screenshot_lock = Mutex.new
         @emitter = Core::EventEmitter.new
         @browser_contexts = {}
 
         @core_browser.once(:disconnected) do
           @disconnected = true
+          @emitter.emit(:disconnected)
           @emitter.dispose
         end
 
@@ -76,6 +119,13 @@ module Puppeteer
         @default_browser_context = browser_context_for(default_user_context)
 
         register_exit_cleanup if @launcher
+        pending = session.take_pending_console
+        unless pending.empty?
+          Async do |task|
+            task.yield
+            pending.each { |entry| session.emit("log.entryAdded", entry) if connected? }
+          end
+        end
       end
 
       # Launch a new Firefox browser instance
@@ -90,7 +140,12 @@ module Puppeteer
       # @rbs ws_options: Hash[Symbol, untyped]? -- WebSocket options (:headers, :keep_alive, :keep_alive_interval_ms)
       # @rbs return: Browser -- Browser instance
       def self.launch(executable_path: nil, user_data_dir: nil, headless: true, args: nil, timeout: nil,
-                      accept_insecure_certs: false, logger: nil, headers: nil, ws_options: nil)
+                      accept_insecure_certs: false, logger: nil, headers: nil, ws_options: nil,
+                      target_filter: nil, download_behavior: nil, enable_extensions: nil)
+        if target_filter
+          raise UnsupportedOperationError, "targetFilter is not supported with the WebDriver BiDi protocol"
+        end
+
         launcher = BrowserLauncher.new(
           executable_path: executable_path,
           user_data_dir: user_data_dir,
@@ -112,9 +167,16 @@ module Puppeteer
         connection = Connection.new(transport, logger: logger)
 
         browser = create(connection: connection, launcher: launcher, ws_endpoint: ws_endpoint,
-                         accept_insecure_certs: accept_insecure_certs)
-        _target = browser.wait_for_target { |target| target.type == 'page' }
+                         accept_insecure_certs: accept_insecure_certs, download_behavior: download_behavior)
+        browser.wait_for_target { |target| target.type == "page" }
+        if enable_extensions.is_a?(Array) && !enable_extensions.empty?
+          AsyncUtils.await_promise_all(*enable_extensions.map { |path| -> { browser.install_extension(path) } })
+        end
         browser
+      rescue StandardError
+        transport&.close
+        launcher&.kill
+        raise
       end
 
       # Connect to an existing Firefox browser instance
@@ -126,7 +188,11 @@ module Puppeteer
       # @rbs ws_options: Hash[Symbol, untyped]? -- WebSocket options (:headers, :keep_alive, :keep_alive_interval_ms)
       # @rbs return: Browser -- Browser instance
       def self.connect(ws_endpoint, timeout: nil, accept_insecure_certs: false, logger: nil,
-                       headers: nil, ws_options: nil)
+                       headers: nil, ws_options: nil, target_filter: nil, download_behavior: nil)
+        if target_filter
+          raise UnsupportedOperationError, "targetFilter is not supported with the WebDriver BiDi protocol"
+        end
+
         transport = Transport.new(ws_endpoint, logger: logger, headers: headers, ws_options: ws_options)
         timeout_ms = ((timeout || 30) * 1000).to_i
         AsyncUtils.async_timeout(timeout_ms) { transport.connect }.wait
@@ -143,7 +209,10 @@ module Puppeteer
         end
 
         create(connection: connection, launcher: nil, ws_endpoint: ws_endpoint,
-               accept_insecure_certs: accept_insecure_certs)
+               accept_insecure_certs: accept_insecure_certs, download_behavior: download_behavior)
+      rescue StandardError
+        transport&.close
+        raise
       end
 
       # Get BiDi session status
@@ -169,9 +238,23 @@ module Puppeteer
 
       # Create a new browser context
       # @rbs return: BrowserContext -- New browser context
-      def create_browser_context
-        user_context = @core_browser.create_user_context.wait
+      def create_browser_context(download_behavior: nil)
+        options = {}
+        options[:download_behavior] = download_behavior if download_behavior
+        user_context = @core_browser.create_user_context(**options).wait
         browser_context_for(user_context)
+      end
+
+      # @rbs path: String -- Path to the extension
+      # @rbs return: Extension
+      def install_extension(path)
+        Extension.new(@core_browser.install_extension(path).wait, path)
+      end
+
+      # @rbs extension: Extension | String -- Installed extension or its identifier
+      # @rbs return: void
+      def uninstall_extension(extension)
+        @core_browser.uninstall_extension(extension.is_a?(Extension) ? extension.id : extension).wait
       end
 
       # Get all pages
@@ -274,12 +357,17 @@ module Puppeteer
         @core_browser.set_client_window_state(params).wait
       end
 
+      # @api private
+      def emit_page_event(event, data)
+        @emitter.emit(event, data)
+      end
+
       # Register event handler
       # @rbs event: String | Symbol -- Event name
       # @rbs &block: (untyped) -> void -- Event handler
       # @rbs return: Browser -- This browser
       def on(event, &block)
-        if TARGET_EVENTS.include?(event.to_sym)
+        if TARGET_EVENTS.include?(event.to_sym) || PAGE_EVENTS.include?(event.to_sym)
           @emitter.on(event, &block)
         else
           @connection.on(event, &block)
@@ -292,7 +380,7 @@ module Puppeteer
       # @rbs &block: (untyped) -> void -- Event handler
       # @rbs return: Browser -- This browser
       def once(event, &block)
-        if TARGET_EVENTS.include?(event.to_sym)
+        if TARGET_EVENTS.include?(event.to_sym) || PAGE_EVENTS.include?(event.to_sym)
           @emitter.once(event, &block)
         else
           # @type var wrapper: ^(untyped) -> void
@@ -310,7 +398,7 @@ module Puppeteer
       # @rbs &block: ((untyped) -> void)? -- Event handler to remove
       # @rbs return: Browser -- This browser
       def off(event, &block)
-        if TARGET_EVENTS.include?(event.to_sym)
+        if TARGET_EVENTS.include?(event.to_sym) || PAGE_EVENTS.include?(event.to_sym)
           @emitter.off(event, &block)
         else
           @connection.off(event, &block)
@@ -321,13 +409,13 @@ module Puppeteer
       # Close the browser
       # @rbs return: void
       def close
-        return if @connection.closed?
+        return if @closed
 
         @closed = true
 
         begin
           begin
-            @core_browser.close.wait
+            @core_browser.close.wait unless @connection.closed?
           rescue StandardError => e
             debug_error(e)
           ensure
@@ -385,7 +473,10 @@ module Puppeteer
       # @rbs timeout: Integer? -- Timeout in milliseconds (default: 30000)
       # @rbs &predicate: (BrowserTarget | PageTarget | FrameTarget) -> boolish -- Predicate for each Target
       # @rbs return: BrowserTarget | PageTarget | FrameTarget -- Matching target
-      def wait_for_target(timeout: nil, &predicate)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def wait_for_target(timeout: nil, signal: nil, &predicate)
+        return signal.run { wait_for_target(timeout: timeout, &predicate) } if signal
+
         predicate ||= ->(_target) { true }
         timeout_ms = timeout || 30_000
         raise ArgumentError, 'timeout must be >= 0' if timeout_ms && timeout_ms.negative?

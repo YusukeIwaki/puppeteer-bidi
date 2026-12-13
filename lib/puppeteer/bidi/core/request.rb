@@ -188,33 +188,30 @@ module Puppeteer
           session.async_send_command('network.provideResponse', params)
         end
 
-        # Fetch POST data for the request
-        # @rbs return: Async::Task[String?] -- POST data
-        def fetch_post_data
-          unless has_post_data?
-            return Async do
-              nil
-            end
-          end
+        # @rbs return: Async::Task[String?] -- Unmodified request bytes
+        def request_content
+          return Async { nil } unless has_post_data?
           return @request_body_task if @request_body_task
 
-          @request_body_task = Async do
-            result = session.async_send_command('network.getData', {
-              dataType: 'request',
-              request: id
-            }).wait
+          # Async starts immediately and can yield before assignment.
+          # @type var body: Async::Task[String?]
+          body = Async do |task|
+            task.yield
+            result = session.async_send_command("network.getData", { dataType: "request", request: id }).wait
+            bytes = result.fetch("bytes")
+            bytes["type"] == "base64" ? Base64.strict_decode64(bytes.fetch("value")) : bytes.fetch("value").b
+          end
+          @request_body_task = body
+        end
 
-            bytes = result['bytes']
-            if bytes['type'] == 'string'
-              bytes['value']
-            else
-              raise "Collected request body data of type #{bytes['type']} is not supported"
-            end
+        # @rbs return: Async::Task[String?] -- UTF-8 text as decoded by TextDecoder
+        def fetch_post_data
+          Async do
+            request_content.wait&.dup&.force_encoding(Encoding::UTF_8)&.scrub&.delete_prefix("\uFEFF")
           end
         end
 
-        # Get response content
-        # @rbs return: Async::Task[String] -- Response content as binary string
+        # @rbs return: Async::Task[String] -- Response bytes
         def response_content
           return @response_content_task if @response_content_task
 
@@ -227,7 +224,7 @@ module Puppeteer
 
               bytes = result['bytes']
               if bytes['type'] == 'base64'
-                [bytes['value']].pack('m0')
+                Base64.strict_decode64(bytes['value'])
               else
                 bytes['value']
               end
@@ -269,14 +266,14 @@ module Puppeteer
 
         def initialize_request
           # Listen for browsing context closure
-          @browsing_context.once(:closed) do |reason|
+          listen(@browsing_context, :closed) do |reason|
             @error = reason
             emit(:error, @error)
             dispose
           end
 
           # Listen for redirect
-          session.on('network.beforeRequestSent') do |event|
+          listen(session, 'network.beforeRequestSent') do |event|
             next unless event['context'] == @browsing_context.id
             next unless event.dig('request', 'request') == id
 
@@ -297,19 +294,23 @@ module Puppeteer
           end
 
           # Listen for authentication required
-          session.on('network.authRequired') do |event|
+          listen(session, 'network.authRequired') do |event|
             next unless event['context'] == @browsing_context.id
             next unless event.dig('request', 'request') == id
-            next unless event['isBlocked']
+            @event["isBlocked"] = event["isBlocked"]
+            next unless blocked?
 
             emit(:authenticate, nil)
           end
 
           # Listen for fetch error
-          session.on('network.fetchError') do |event|
+          listen(session, 'network.fetchError') do |event|
             next unless event['context'] == @browsing_context.id
             next unless event.dig('request', 'request') == id
             next unless event['redirectCount'] == @event['redirectCount']
+
+            @event["isBlocked"] = event["isBlocked"]
+            @event["request"].merge!(event["request"].slice("headers", "timings"))
 
             @error = event['errorText']
             emit(:error, @error)
@@ -317,29 +318,35 @@ module Puppeteer
           end
 
           # Listen for response started
-          session.on('network.responseStarted') do |event|
+          listen(session, 'network.responseStarted') do |event|
             next unless event['context'] == @browsing_context.id
             next unless event.dig('request', 'request') == id
             next unless event['redirectCount'] == @event['redirectCount']
 
+            @event["isBlocked"] = event["isBlocked"]
+            @event["request"].merge!(event["request"].slice("headers", "timings"))
+
             @response = event['response']
-            @event['request']['timings'] = event.dig('request', 'timings')
             emit(:response, @response)
           end
 
           # Listen for response completed
-          session.on('network.responseCompleted') do |event|
+          listen(session, 'network.responseCompleted') do |event|
             next unless event['context'] == @browsing_context.id
             next unless event.dig('request', 'request') == id
             next unless event['redirectCount'] == @event['redirectCount']
 
+            @event["isBlocked"] = event["isBlocked"]
+            @event["request"].merge!(event["request"].slice("headers", "timings"))
+
             @response = event['response']
-            @event['request']['timings'] = event.dig('request', 'timings')
             emit(:success, @response)
 
             # Don't dispose if this is a redirect
             status = @response['status']
-            dispose unless status >= 300 && status < 400
+            redirect = [301, 302, 303, 307, 308].include?(status) &&
+              @response["headers"]&.any? { |header| header["name"].casecmp?("location") }
+            dispose unless redirect
           end
         end
       end

@@ -161,22 +161,22 @@ module Puppeteer
       # @rbs mapper: String -- JavaScript mapper function
       # @rbs &block: () -> String -- Optional block returning mapper string
       # @rbs return: Locator -- Mapped locator
-      def map(mapper = nil, &block)
+      def map(mapper = nil, *args, &block)
         mapper = mapper || block&.call
         raise ArgumentError, "mapper is required" unless mapper
 
-        map_handle(mapper)
+        map_handle(mapper, *args)
       end
 
       # Filter the locator using a JavaScript predicate.
       # @rbs predicate: String -- JavaScript predicate function
       # @rbs &block: () -> String -- Optional block returning predicate string
       # @rbs return: Locator -- Filtered locator
-      def filter(predicate = nil, &block)
+      def filter(predicate = nil, *args, &block)
         predicate = predicate || block&.call
         raise ArgumentError, "predicate is required" unless predicate
 
-        FilteredLocator.new(_clone, predicate)
+        FilteredLocator.new(_clone, predicate, *args)
       end
 
       # Click the located element.
@@ -184,10 +184,11 @@ module Puppeteer
       # @rbs count: Integer -- Number of clicks
       # @rbs delay: Numeric? -- Delay between clicks in ms
       # @rbs offset: Hash[Symbol, Numeric]? -- Click offset from element center
+      # @rbs check_coverage: bool -- Check for an obstruction at the click point
       # @rbs return: void
-      def click(button: "left", count: 1, delay: nil, offset: nil)
+      def click(button: "left", count: 1, delay: nil, offset: nil, check_coverage: true)
         perform_action("Locator.click", wait_for_enabled: true) do |handle|
-          handle.click(button: button, count: count, delay: delay, offset: offset)
+          handle.click(button: button, count: count, delay: delay, offset: offset, check_coverage: check_coverage)
           nil
         end
       end
@@ -200,44 +201,85 @@ module Puppeteer
         typing_threshold ||= 100
 
         perform_action("Locator.fill", wait_for_enabled: true) do |handle|
-          input_type = handle.evaluate(<<~JS)
-            (el) => {
+          input_type = handle.evaluate(<<~'JS', value)
+            (el, newValue) => {
               if (el instanceof HTMLSelectElement) {
-                return "select";
+                if (
+                  !Array.from(el.options).some(option => {
+                    return option.value === newValue;
+                  })
+                ) {
+                  throw new Error(
+                    `Element has no option with the value "${newValue}".`,
+                  );
+                }
+                return 'select';
               }
               if (el instanceof HTMLTextAreaElement) {
-                return "typeable-input";
+                if (el.readOnly) {
+                  throw new Error('Element is read-only.');
+                }
+                return 'typeable-input';
               }
               if (el instanceof HTMLInputElement) {
+                if (el.type === 'checkbox' || el.type === 'radio') {
+                  return 'checkable-input';
+                }
+                if (
+                  el.readOnly &&
+                  [
+                    'text',
+                    'search',
+                    'url',
+                    'tel',
+                    'email',
+                    'password',
+                    'number',
+                    'date',
+                    'month',
+                    'week',
+                    'time',
+                    'datetime-local',
+                  ].includes(el.type)
+                ) {
+                  throw new Error('Element is read-only.');
+                }
+                if (el.type !== 'file' && String(newValue) !== '') {
+                  // Validate without modifying the element before a possible retry.
+                  const probe = document.createElement('input');
+                  probe.type = el.type;
+                  probe.value = String(newValue);
+                  if (probe.value === '') {
+                    throw new Error(
+                      `Element did not accept the value "${newValue}".`,
+                    );
+                  }
+                }
                 switch (el.type) {
-                  case "checkbox":
-                  case "radio":
-                    return "checkable-input";
-                  case "text":
-                  case "url":
-                  case "tel":
-                  case "search":
-                  case "password":
-                  case "number":
-                  case "email":
-                    return "typeable-input";
+                  case 'text':
+                  case 'url':
+                  case 'tel':
+                  case 'search':
+                  case 'password':
+                  case 'number':
+                  case 'email':
+                    return 'typeable-input';
                   default:
-                    return "other-input";
+                    return 'other-input';
                 }
               }
 
-              switch (el.getAttribute("role")) {
-                case "checkbox":
-                case "radio":
-                case "switch":
-                  return "checkable-input";
+              switch (el.getAttribute('role')) {
+                case 'checkbox':
+                case 'radio':
+                case 'switch':
+                  return 'checkable-input';
               }
 
               if (el.isContentEditable) {
-                return "contenteditable";
+                return 'contenteditable';
               }
-
-              return "unknown";
+              return 'unknown';
             }
           JS
 
@@ -365,8 +407,8 @@ module Puppeteer
         @wait_for_stable_bounding_box
       end
 
-      def map_handle(mapper)
-        MappedLocator.new(_clone, mapper)
+      def map_handle(mapper, *args)
+        MappedLocator.new(_clone, mapper, *args)
       end
 
       def _clone
@@ -634,20 +676,21 @@ module Puppeteer
 
     # Locator that filters results using a predicate.
     class FilteredLocator < DelegatedLocator
-      def initialize(delegate, predicate)
+      def initialize(delegate, predicate, *args)
         super(delegate)
         @predicate = predicate
+        @args = args
       end
 
       protected
 
       def _clone
-        FilteredLocator.new(delegate.clone, @predicate).copy_options(self)
+        FilteredLocator.new(delegate.clone, @predicate, *@args).copy_options(self)
       end
 
       def _wait(timeout_ms:, deadline:)
         handle = delegate.__send__(:_wait, timeout_ms: timeout_ms, deadline: deadline)
-        matched = handle.evaluate(@predicate)
+        matched = handle.evaluate(@predicate, *@args)
         raise RetryableError unless matched
 
         handle
@@ -656,20 +699,21 @@ module Puppeteer
 
     # Locator that maps results using a mapper.
     class MappedLocator < DelegatedLocator
-      def initialize(delegate, mapper)
+      def initialize(delegate, mapper, *args)
         super(delegate)
         @mapper = mapper
+        @args = args
       end
 
       protected
 
       def _clone
-        MappedLocator.new(delegate.clone, @mapper).copy_options(self)
+        MappedLocator.new(delegate.clone, @mapper, *@args).copy_options(self)
       end
 
       def _wait(timeout_ms:, deadline:)
         handle = delegate.__send__(:_wait, timeout_ms: timeout_ms, deadline: deadline)
-        handle.evaluate_handle(@mapper)
+        handle.evaluate_handle(@mapper, *@args)
       end
     end
 

@@ -174,15 +174,16 @@ module Puppeteer
       # @rbs count: Integer -- Number of clicks
       # @rbs delay: Numeric? -- Delay between clicks in ms
       # @rbs offset: Hash[Symbol, Numeric]? -- Click offset from element center
+      # @rbs check_coverage: bool -- Check for an obstruction at the click point
       # @rbs return: void
-      def click(selector, button: 'left', count: 1, delay: nil, offset: nil)
+      def click(selector, button: 'left', count: 1, delay: nil, offset: nil, check_coverage: true)
         assert_not_detached
 
         handle = query_selector(selector)
         raise SelectorNotFoundError, selector unless handle
 
         begin
-          handle.click(button: button, count: count, delay: delay, offset: offset)
+          handle.click(button: button, count: count, delay: delay, offset: offset, check_coverage: check_coverage)
         ensure
           handle.dispose
         end
@@ -246,16 +247,70 @@ module Puppeteer
         @browsing_context.url
       end
 
+      # @rbs timeout: Numeric?
+      # @rbs signal: AbortSignal?
+      # @rbs return: DeviceRequestPrompt
+      def wait_for_device_prompt(timeout: nil, signal: nil)
+        return signal.run { wait_for_device_prompt(timeout: timeout) } if signal
+
+        assert_not_detached
+        timeout_ms = timeout || page.timeout_settings.timeout
+        task = @browsing_context.wait_for_device_prompt(timeout_ms)
+        begin
+          DeviceRequestPrompt.new(@browsing_context, task.wait)
+        rescue Async::TimeoutError
+          raise TimeoutError, "Waiting for `DeviceRequestPrompt` failed: #{timeout_ms}ms exceeded"
+        ensure
+          task.stop
+        end
+      end
+
       # Navigate to a URL
       # @rbs url: String -- URL to navigate to
       # @rbs wait_until: String -- When to consider navigation complete ('load', 'domcontentloaded')
       # @rbs timeout: Numeric? -- Navigation timeout in ms (0 for infinite)
       # @rbs return: HTTPResponse? -- Response or nil
-      def goto(url, wait_until: 'load', timeout: nil)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def goto(url, wait_until: 'load', timeout: nil, signal: nil)
+        return signal.run { goto(url, wait_until: wait_until, timeout: timeout) } if signal
+
         response = wait_for_navigation(timeout: timeout, wait_until: wait_until) do
           @browsing_context.navigate(url, wait: 'interactive').wait
         end
         response
+      end
+
+      # @rbs url: String? -- Stylesheet URL
+      # @rbs path: String? -- Local CSS path
+      # @rbs content: String? -- Inline CSS
+      # @rbs return: ElementHandle
+      def add_style_tag(url: nil, path: nil, content: nil)
+        assert_not_detached
+        unless [url, path, content].count { |value| !value.to_s.empty? } == 1
+          raise ArgumentError, "Exactly one of \x60url\x60, \x60path\x60, or \x60content\x60 must be specified."
+        end
+        if path
+          content = File.read(path, encoding: "UTF-8") + "/*# sourceURL=#{path.delete("\n")}*/"
+        end
+        handle = isolated_realm.evaluate_handle(<<~JS, url, content)
+          (url, content) => new Promise((resolve, reject) => {
+            const element = document.createElement(url ? "link" : "style");
+            if (url) {
+              element.rel = "stylesheet";
+              element.href = url;
+            } else {
+              element.appendChild(document.createTextNode(content));
+            }
+            element.addEventListener("load", () => resolve(element), {once: true});
+            element.addEventListener("error", event => {
+              reject(new Error(event.message ?? "Could not load style"));
+            }, {once: true});
+            document.head.appendChild(element);
+            // Firefox fires neither load nor error for a blocked inline stylesheet.
+            if (!url && !element.sheet) reject(new Error("Could not load style: Content Security Policy"));
+          })
+        JS
+        main_realm.transfer_handle(handle).as_element || raise("Expected a style element")
       end
 
       # Set frame content
@@ -263,7 +318,10 @@ module Puppeteer
       # @rbs wait_until: String | Array[String] -- Lifecycle events to wait for ('load', 'domcontentloaded')
       # @rbs timeout: Numeric? -- Timeout in ms (0 for infinite)
       # @rbs return: void
-      def set_content(html, wait_until: 'load', timeout: nil)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def set_content(html, wait_until: 'load', timeout: nil, signal: nil)
+        return signal.run { set_content(html, wait_until: wait_until, timeout: timeout) } if signal
+
         assert_not_detached
 
         wait_until_values = wait_until.is_a?(Array) ? wait_until : [wait_until]
@@ -391,7 +449,10 @@ module Puppeteer
       # @rbs wait_until: String | Array[String] -- When to consider navigation complete
       # @rbs &block: (-> void)? -- Optional block to trigger navigation
       # @rbs return: HTTPResponse? -- Response or nil
-      def wait_for_navigation(timeout: nil, wait_until: 'load', &block)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def wait_for_navigation(timeout: nil, wait_until: 'load', ignore_same_document: false, signal: nil, &block)
+        return signal.run { wait_for_navigation(timeout: timeout, wait_until: wait_until, ignore_same_document: ignore_same_document, &block) } if signal
+
         assert_not_detached
 
         navigation_timeout_ms = timeout || page.timeout_settings.navigation_timeout
@@ -417,44 +478,28 @@ module Puppeteer
         # This avoids race conditions and follows Puppeteer's Promise-based pattern
         promise = Async::Promise.new
 
-        # Track navigation type for response creation
-        navigation_type = nil  # :full_page, :fragment, or :history
-        navigation_obj = nil  # The navigation object we're waiting for
+        navigation_obj = nil
         load_listener_registered = false
+        load_listener = proc { promise.resolve(:full_page) unless promise.resolved? }
+        navigation_listeners = {
+          fragment: proc { promise.resolve(nil) unless ignore_same_document || promise.resolved? },
+          failed: proc { promise.resolve(nil) unless promise.resolved? },
+          aborted: proc { promise.resolve(nil) unless detached? || promise.resolved? },
+        }
 
-        # Define load_listener upfront to satisfy type checker
-        load_listener = proc do
-          promise.resolve(:full_page) unless promise.resolved?
-        end
-
-        # Helper to set up navigation listeners
         setup_navigation_listeners = proc do |navigation|
           navigation_obj = navigation
-          navigation_type = :full_page
+          navigation_listeners.each { |event, listener| navigation.once(event, &listener) }
+        end
 
-          # Set up listeners for navigation completion
-          # Listen for fragment, failed, aborted events
-          navigation.once(:fragment) do
-            promise.resolve(nil) unless promise.resolved?
-          end
+        commit_listener = proc do |id|
+          next unless navigation_obj && !load_listener_registered
+          next if navigation_obj.id && navigation_obj.id != id
 
-          navigation.once(:failed) do
-            promise.resolve(nil) unless promise.resolved?
-          end
-
-          navigation.once(:aborted) do
-            next if detached?
-            promise.resolve(nil) unless promise.resolved?
-          end
-
-          # Also listen for load/domcontentloaded events to complete navigation
           if load_event
-            unless load_listener_registered
-              @browsing_context.once(load_event, &load_listener)
-              load_listener_registered = true
-            end
+            @browsing_context.once(load_event, &load_listener)
+            load_listener_registered = true
           else
-            # No lifecycle events requested; resolve once navigation is observed.
             promise.resolve(:full_page) unless promise.resolved?
           end
         end
@@ -471,13 +516,13 @@ module Puppeteer
         history_listener = proc do
           # History API navigations (without Navigation object)
           # Only resolve if we haven't attached to a navigation
-          promise.resolve(nil) unless navigation_obj || promise.resolved?
+          promise.resolve(nil) unless ignore_same_document || navigation_obj || promise.resolved?
         end
 
         fragment_listener = proc do
           # Fragment navigations (anchor links, hash changes)
           # Only resolve if we haven't attached to a navigation
-          promise.resolve(nil) unless navigation_obj || promise.resolved?
+          promise.resolve(nil) unless ignore_same_document || navigation_obj || promise.resolved?
         end
 
         closed_listener = proc do
@@ -485,6 +530,7 @@ module Puppeteer
           promise.reject(FrameDetachedError.new('Navigating frame was detached')) unless promise.resolved?
         end
 
+        @browsing_context.on(:navigation_committed, &commit_listener)
         @browsing_context.on(:navigation, &navigation_listener)
         @browsing_context.on(:history_updated, &history_listener)
         @browsing_context.on(:fragment_navigated, &fragment_listener)
@@ -495,45 +541,22 @@ module Puppeteer
           # This follows Puppeteer's pattern where waitForNavigation can attach to
           # an already-started navigation (e.g., when called after goto)
           existing_nav = @browsing_context.navigation
-          if existing_nav && !existing_nav.disposed?
+          if !ignore_same_document && existing_nav && !existing_nav.disposed?
             # Attach to the existing navigation
             setup_navigation_listeners.call(existing_nav)
           end
 
-          # Execute the block if provided (this may trigger navigation)
-          # Block executes in the same Fiber context for cooperative multitasking
-          Async(&block).wait if block
+          # One deadline covers the triggering operation, document and network idle.
+          result = AsyncUtils.async_timeout(navigation_timeout_ms, -> do
+            block&.call
+            next promise.wait if network_idle_events.empty?
 
-          # Wait for navigation with timeout using Async (Fiber-based)
-          if network_idle_events.any?
-            # Puppeteer's pattern: wait for both navigation completion AND network idle
-            # Determine concurrency based on network idle event
-            concurrency = network_idle_events.include?('networkidle0') ? 0 : 2
-
-            # Wait for both navigation and network idle in parallel using promise_all
-            if navigation_timeout_ms == 0
-              navigation_result, _ = AsyncUtils.await_promise_all(
-                promise,
-                -> { page.wait_for_network_idle(idle_time: 500, timeout: timeout, concurrency: concurrency) }
-              )
-            else
-              navigation_result, _ = AsyncUtils.async_timeout(navigation_timeout_ms, -> do
-                AsyncUtils.await_promise_all(
-                  promise,
-                  -> { page.wait_for_network_idle(idle_time: 500, timeout: timeout, concurrency: concurrency) }
-                )
-              end).wait
-            end
-
-            result = navigation_result
-          else
-            # Only wait for navigation
-            result = if navigation_timeout_ms == 0
-                       promise.wait
-                     else
-                       AsyncUtils.async_timeout(navigation_timeout_ms, promise).wait
-                     end
-          end
+            concurrency = network_idle_events.include?("networkidle0") ? 0 : 2
+            AsyncUtils.await_promise_all(
+              promise,
+              -> { page.wait_for_network_idle(idle_time: 500, timeout: 0, concurrency: concurrency) }
+            ).first
+          end).wait
 
           # Return HTTPResponse for full page navigation, nil for fragment/history
           return nil unless result == :full_page
@@ -543,6 +566,8 @@ module Puppeteer
           raise Puppeteer::Bidi::TimeoutError, "Navigation timeout of #{navigation_timeout_ms} ms exceeded"
         ensure
           # Clean up listeners
+          navigation_listeners.each { |event, listener| navigation_obj&.off(event, &listener) }
+          @browsing_context.off(:navigation_committed, &commit_listener)
           @browsing_context.off(:navigation, &navigation_listener)
           @browsing_context.off(:history_updated, &history_listener)
           @browsing_context.off(:fragment_navigated, &fragment_listener)
@@ -568,7 +593,10 @@ module Puppeteer
       # @rbs timeout: Numeric? -- Wait timeout in ms
       # @rbs &block: ((ElementHandle?) -> void)? -- Optional block called with element
       # @rbs return: ElementHandle? -- Element or nil if hidden
-      def wait_for_selector(selector, visible: nil, hidden: nil, timeout: nil, &block)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def wait_for_selector(selector, visible: nil, hidden: nil, timeout: nil, signal: nil, &block)
+        return signal.run { wait_for_selector(selector, visible: visible, hidden: hidden, timeout: timeout, &block) } if signal
+
         result = QueryHandler.instance.get_query_handler_and_selector(selector)
         result.query_handler.new.wait_for(self, result.updated_selector, visible: visible, hidden: hidden, polling: result.polling, timeout: timeout, &block)
       end
@@ -669,15 +697,18 @@ module Puppeteer
 
         # Listen for navigation events and emit framenavigated
         # Following Puppeteer's pattern: emit framenavigated on DOMContentLoaded
+        @browsing_context.on(:load) { page.emit(:load) unless parent_frame }
         @browsing_context.on(:dom_content_loaded) do
+          page.emit(:domcontentloaded) unless parent_frame
           page.emit(:framenavigated, self)
+          page.emit(:framenavigatednewdocument, self)
         end
 
-        # Also emit framenavigated on fragment navigation (anchor links, hash changes)
-        # Note: Puppeteer uses navigation.once('fragment'), but we listen to
-        # browsingContext's fragment_navigated which is equivalent
-        @browsing_context.on(:fragment_navigated) do
-          page.emit(:framenavigated, self)
+        %i[fragment_navigated history_updated].each do |event|
+          @browsing_context.on(event) do
+            page.emit(:framenavigated, self)
+            page.emit(:framenavigatedsamedocument, self)
+          end
         end
 
         @browsing_context.on(:userprompt) do |user_prompt|
@@ -705,19 +736,43 @@ module Puppeteer
           end
         end
 
+        @browsing_context.on(:worker) do |realm|
+          worker = WebWorker.new(self, realm)
+          realm.on(:log) { |entry| dispatch_log(entry, worker) }
+          realm.once(:destroyed) { page.remove_worker(worker) }
+          page.add_worker(worker)
+        end
+
         @browsing_context.on(:log) do |entry|
-          if entry["type"] == "console"
-            page.emit(:console, console_message_from_log_entry(entry))
-          elsif entry["type"] == "javascript"
-            page.emit(:pageerror, Error.new(entry["text"].to_s))
-          else
-            log_error("Unhandled LogEntry with type #{entry["type"].inspect} and level #{entry["level"].inspect}")
-          end
+          next if page.workers.any? { |worker| worker.realm.id == entry.dig("source", "realm") }
+
+          dispatch_log(entry)
         end
       end
 
-      def console_message_from_log_entry(entry)
-        args = (entry["args"] || []).map { |arg| JSHandle.from(arg, main_realm.core_realm) }
+      def dispatch_log(entry, worker = nil)
+        case entry["type"]
+        when "console"
+          message = console_message_from_log_entry(entry, worker)
+          worker&.emit(:console, message)
+          page.emit(:console, message)
+        when "javascript"
+          exception = RemoteException.new(entry["text"].to_s, console_message_stack_trace(entry["stackTrace"]))
+          worker&.emit(:exception, exception)
+          error = Error.new(exception.text)
+          error.set_backtrace(exception.stack_trace.map do |frame|
+            "#{frame[:url]}:#{frame[:line_number] + 1}:#{frame[:column_number] + 1} in #{frame[:function_name]}"
+          end)
+          page.emit(:pageerror, error)
+          page.emit(:exception, exception)
+        else
+          log_error("Unhandled LogEntry with type #{entry["type"].inspect} and level #{entry["level"].inspect}")
+        end
+      end
+
+      def console_message_from_log_entry(entry, worker = nil)
+        realm = worker ? worker.realm : main_realm.core_realm
+        args = (entry["args"] || []).map { |arg| JSHandle.from(arg, realm) }
         text = args.each_with_index.map do |handle, index|
           console_arg_text(entry["args"][index], handle)
         end.join(" ")
@@ -728,6 +783,8 @@ module Puppeteer
           text: text,
           args: args,
           location: console_message_location(entry["stackTrace"]),
+          frame: worker ? nil : self,
+          worker: worker,
           stack_trace: console_message_stack_trace(entry["stackTrace"])
         )
       end
@@ -746,6 +803,7 @@ module Puppeteer
       end
 
       def console_arg_text(remote_value, handle)
+        return remote_value["type"] if %w[null undefined].include?(remote_value["type"])
         return Deserializer.deserialize(remote_value).to_s if handle.primitive_value?
 
         handle.to_s

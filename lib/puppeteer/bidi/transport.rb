@@ -27,6 +27,23 @@ module Puppeteer
         end
       end
 
+      # Limit frames before the protocol reader allocates their payload. Control
+      # frames may interrupt a fragmented data message and have their own limit.
+      module PayloadLimit
+        attr_accessor :max_payload
+
+        def read_frame
+          remaining = max_payload - (@received_bytes || 0)
+          frame = super([remaining, 125].max)
+          if frame && (frame.data? || frame.opcode.zero?)
+            raise ClosedError, "Max payload size exceeded" if frame.length > remaining
+
+            @received_bytes = frame.finished? ? 0 : max_payload - remaining + frame.length
+          end
+          frame
+        end
+      end
+
       attr_reader :url
 
       # @rbs url: String -- WebSocket endpoint URL
@@ -49,6 +66,8 @@ module Puppeteer
         @logger_explicit = !logger.nil?
         @debug_error = @logger&.call(Debug::ERROR)
         @headers = ws_option(ws_options, :headers) || headers
+        @max_payload = ws_option(ws_options, :max_payload) || 256 * 1024 * 1024
+        @handshake_timeout = ws_option(ws_options, :handshake_timeout)
         @keep_alive = !!ws_option(ws_options, :keep_alive)
         @keep_alive_interval_ms = ws_option(ws_options, :keep_alive_interval_ms) ||
                                   DEFAULT_KEEP_ALIVE_INTERVAL_MS
@@ -63,6 +82,15 @@ module Puppeteer
       def connect
         connection_promise = Async::Promise.new
         @task = Async do |task|
+          if @handshake_timeout&.positive?
+            timer = task.async do
+              sleep(@handshake_timeout / 1000.0)
+              unless connection_promise.resolved?
+                connection_promise.reject(TimeoutError.new("Opening handshake has timed out"))
+                task.stop
+              end
+            end
+          end
           endpoint = Async::HTTP::Endpoint.parse(@url)
 
           connect_options = {}
@@ -71,6 +99,11 @@ module Puppeteer
 
           # Connect to WebSocket - this matches minibidi's implementation
           Async::WebSocket::Client.connect(endpoint, **connect_options) do |connection|
+            timer&.stop
+            if @max_payload.positive?
+              connection.framer.extend(PayloadLimit)
+              connection.framer.max_payload = @max_payload
+            end
             @connection = connection
             @connected = true
             connection_promise.resolve(connection)
@@ -82,9 +115,10 @@ module Puppeteer
         rescue => e
           log_error("Transport connect error: #{e.class} - #{e.message}")
           log_error(e.backtrace.join("\n"))
-          connection_promise.reject(e)
+          connection_promise.reject(e) unless connection_promise.resolved?
           close
         ensure
+          timer&.stop
           @connected = false
         end
         connection_promise
@@ -120,7 +154,7 @@ module Puppeteer
         stop_keepalive
         @connection&.close
         @on_close&.call
-        @task&.stop
+        @task&.stop unless @task == current_task
       end
 
       def closed?
@@ -203,7 +237,9 @@ module Puppeteer
 
       def receive_loop(connection)
         while (message = connection.read)
-          next if message.nil?
+          if @max_payload.positive? && message.to_str.bytesize > @max_payload
+            raise ClosedError, "Max payload size exceeded"
+          end
 
           Async do
             data = JSON.parse(message.to_str)

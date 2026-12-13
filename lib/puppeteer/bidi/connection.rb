@@ -137,6 +137,7 @@ module Puppeteer
         end
         @pending_commands.clear
 
+        @event_listeners.delete(:closed)&.each { |listener| listener.call(nil) }
         @transport.close
       end
 
