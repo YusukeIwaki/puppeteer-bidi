@@ -78,12 +78,6 @@ module Async
   end
 end
 
-class Thread
-  class Mutex
-    def synchronize: [T] () { () -> T } -> T
-  end
-end
-
 module Protocol
   module WebSocket
     class TextMessage
