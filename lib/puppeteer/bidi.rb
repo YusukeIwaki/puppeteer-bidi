@@ -37,8 +37,11 @@ require "puppeteer/bidi/keyboard"
 require "puppeteer/bidi/mouse"
 require "puppeteer/bidi/http_request"
 require "puppeteer/bidi/http_response"
+require "puppeteer/bidi/remote_exception"
+require "puppeteer/bidi/web_worker"
 require "puppeteer/bidi/console_message"
 require "puppeteer/bidi/dialog"
+require "puppeteer/bidi/device_request_prompt"
 require "puppeteer/bidi/element_handle"
 require "puppeteer/bidi/locator"
 require "puppeteer/bidi/query_handler"
@@ -59,6 +62,11 @@ require "puppeteer/bidi/browser"
 
 module Puppeteer
   module Bidi
+    # @rbs return: QueryHandler -- Registry shared by all realms
+    def self.custom_query_handlers
+      QueryHandler.instance
+    end
+
     # Launch a new browser instance
     # @rbs executable_path: String? -- Path to browser executable
     # @rbs user_data_dir: String? -- Path to user data directory
@@ -72,7 +80,8 @@ module Puppeteer
     # @rbs &block: (Browser) -> untyped -- Block to execute with the browser instance
     # @rbs return: untyped
     def self.launch(executable_path: nil, user_data_dir: nil, headless: true, args: nil, timeout: nil,
-                    accept_insecure_certs: false, logger: nil, headers: nil, ws_options: nil, &block)
+                    accept_insecure_certs: false, logger: nil, headers: nil, ws_options: nil,
+                    target_filter: nil, download_behavior: nil, enable_extensions: nil, &block)
       unless block
         raise ArgumentError, 'Block is required for launch_with_sync'
       end
@@ -88,7 +97,10 @@ module Puppeteer
             accept_insecure_certs: accept_insecure_certs,
             logger: logger,
             headers: headers,
-            ws_options: ws_options
+            ws_options: ws_options,
+            target_filter: target_filter,
+            download_behavior: download_behavior,
+            enable_extensions: enable_extensions
           )
           block.call(browser)
         ensure
@@ -110,7 +122,8 @@ module Puppeteer
     # @rbs return: Browser -- Browser instance
     def self.launch_browser_instance(executable_path: nil, user_data_dir: nil, headless: true, args: nil, timeout: nil,
                                      accept_insecure_certs: false, logger: nil, headers: nil,
-                                     ws_options: nil)
+                                     ws_options: nil,
+                                     target_filter: nil, download_behavior: nil, enable_extensions: nil)
       if async_context?
         Browser.launch(
           executable_path: executable_path,
@@ -121,7 +134,10 @@ module Puppeteer
           accept_insecure_certs: accept_insecure_certs,
           logger: logger,
           headers: headers,
-          ws_options: ws_options
+          ws_options: ws_options,
+          target_filter: target_filter,
+          download_behavior: download_behavior,
+          enable_extensions: enable_extensions
         )
       else
         runner = ReactorRunner.new
@@ -136,7 +152,10 @@ module Puppeteer
               accept_insecure_certs: accept_insecure_certs,
               logger: logger,
               headers: headers,
-              ws_options: ws_options
+              ws_options: ws_options,
+              target_filter: target_filter,
+              download_behavior: download_behavior,
+              enable_extensions: enable_extensions
             )
           end
         rescue StandardError
@@ -159,7 +178,7 @@ module Puppeteer
     # @rbs &block: (Browser) -> untyped -- Block to execute with the browser instance
     # @rbs return: untyped
     def self.connect(ws_endpoint, timeout: nil, accept_insecure_certs: false, logger: nil, headers: nil,
-                   ws_options: nil, &block)
+                   ws_options: nil, target_filter: nil, download_behavior: nil, &block)
       unless block
         raise ArgumentError, 'Block is required for connect_with_sync'
       end
@@ -169,7 +188,7 @@ module Puppeteer
           browser = connect_to_browser_instance(ws_endpoint, timeout: timeout,
                                                 accept_insecure_certs: accept_insecure_certs,
                                                 logger: logger, headers: headers,
-                                                ws_options: ws_options)
+                                                ws_options: ws_options, target_filter: target_filter, download_behavior: download_behavior)
           block.call(browser)
         ensure
           browser&.close
@@ -186,16 +205,18 @@ module Puppeteer
     # @rbs ws_options: Hash[Symbol, untyped]? -- WebSocket options (:headers, :keep_alive, :keep_alive_interval_ms)
     # @rbs return: Browser -- Browser instance
     def self.connect_to_browser_instance(ws_endpoint, timeout: nil, accept_insecure_certs: false, logger: nil,
-                                         headers: nil, ws_options: nil)
+                                         headers: nil, ws_options: nil, target_filter: nil, download_behavior: nil)
       if async_context?
         Browser.connect(ws_endpoint, timeout: timeout, accept_insecure_certs: accept_insecure_certs,
-                          logger: logger, headers: headers, ws_options: ws_options)
+                          logger: logger, headers: headers, ws_options: ws_options,
+                          target_filter: target_filter, download_behavior: download_behavior)
       else
         runner = ReactorRunner.new
         begin
           browser = runner.sync do
             Browser.connect(ws_endpoint, timeout: timeout, accept_insecure_certs: accept_insecure_certs,
-                          logger: logger, headers: headers, ws_options: ws_options)
+                          logger: logger, headers: headers, ws_options: ws_options,
+                          target_filter: target_filter, download_behavior: download_behavior)
           end
         rescue StandardError
           runner.close

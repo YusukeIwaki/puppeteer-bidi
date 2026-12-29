@@ -15,6 +15,25 @@ RSpec.describe 'Page.waitForNavigation' do
     end
   end
 
+  it "retains the final response and redirect chain across GC after load" do
+    with_test_state do |page:, server:, **|
+      server.set_redirect("/navigation-gc", "/grid.html")
+      page.goto(server.empty_page)
+      loaded = Async::Promise.new
+      page.once(:load) { loaded.resolve(nil) }
+
+      response = page.wait_for_navigation do
+        page.evaluate("url => { window.location.href = url }", "#{server.prefix}/navigation-gc")
+        loaded.wait
+        GC.start
+      end
+
+      expect(response).to be_a(Puppeteer::Bidi::HTTPResponse)
+      expect(response.url).to eq("#{server.prefix}/grid.html")
+      expect(response.request.redirect_chain.map(&:url)).to eq(["#{server.prefix}/navigation-gc"])
+    end
+  end
+
   it 'should navigate successfully after encountering network error' do
     with_test_state do |page:, server:, **|
       server.set_route('/network-error') do |request, _writer|
@@ -162,6 +181,11 @@ RSpec.describe 'Page.waitForNavigation' do
   end
 
   it 'should be cancellable' do
-    skip 'Requires JS-specific AbortController/signal support.'
+    with_test_state do |page:, **|
+      signal = Puppeteer::Bidi::AbortSignal.new
+      task = Async { page.wait_for_navigation(signal: signal) }
+      signal.abort
+      expect { task.wait }.to raise_error(Puppeteer::Bidi::AbortError, /aborted/)
+    end
   end
 end

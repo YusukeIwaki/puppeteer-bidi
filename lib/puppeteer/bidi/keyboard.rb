@@ -6,6 +6,13 @@ module Puppeteer
     # Keyboard class for keyboard input operations
     # Based on Puppeteer's BidiKeyboard implementation
     class Keyboard
+      UNSUPPORTED_KEYS = %w[
+        Power Eject CapsLock Convert NonConvert Select Open PrintScreen ContextMenu F13 F14 F15 F16 F17 F18
+        F19 F20 F21 F22 F23 F24 NumLock ScrollLock AudioVolumeMute AudioVolumeDown AudioVolumeUp
+        MediaTrackNext MediaTrackPrevious MediaStop MediaPlayPause AltGraph Props Accept ModeChange Print
+        Execute Attn CrSel ExSel EraseEof Play ZoomOut SoftLeft SoftRight Camera Call EndCall VolumeDown
+        VolumeUp
+      ].freeze
       # @rbs page: Page -- Page instance
       # @rbs browsing_context: Core::BrowsingContext -- Browsing context
       # @rbs return: void
@@ -151,9 +158,11 @@ module Puppeteer
         )
 
         # Whitespace keys
-        when 'Enter', 'NumpadEnter' then "\uE007"
+        when 'Abort' then "\uE001"
+        when 'Enter' then "\uE006"
+        when 'NumpadEnter'  then "\uE007"
         when 'Tab' then "\uE004"
-        when 'Space' then "\uE00D"
+        when "Space" then " "
 
         # Editing keys
         when 'Backspace' then "\uE003"
@@ -254,6 +263,8 @@ module Puppeteer
         when 'BracketRight' then ']'
         when 'Quote' then "'"
 
+        when *UNSUPPORTED_KEYS
+          raise UnsupportedOperationError, "Key \"#{normalized_key}\" is not supported by WebDriver BiDi."
         else
           raise "Unknown key: #{normalized_key.inspect}"
         end

@@ -13,6 +13,14 @@ module Puppeteer
   module Bidi
     # BrowserLauncher handles launching Firefox with BiDi support
     class BrowserLauncher
+      # Keep only owned paths, not launcher instances, alive until exit.
+      TEMP_PROFILES = {}
+      at_exit do
+        TEMP_PROFILES.each do |path, owner|
+          FileUtils.rm_rf(path) if Process.pid == owner
+        end
+      end
+
       class LaunchError < Error; end
 
       # Removal retries for temporary profile directories, mirroring
@@ -76,13 +84,13 @@ module Puppeteer
           begin
             Process.kill('TERM', @process.pid)
             # Give it time to shut down gracefully
-            sleep(0.5)
-            Process.kill('KILL', @process.pid) if @process.alive?
+            Process.kill("KILL", @process.pid) unless @process.join(0.5)
           rescue Errno::ESRCH
             # Process already dead
           end
         end
 
+        @process&.join
         cleanup_temp_user_data_dir
       end
 
@@ -119,6 +127,7 @@ module Puppeteer
         else
           @temp_user_data_dir = Dir.mktmpdir('puppeteer-firefox-')
           @user_data_dir = @temp_user_data_dir
+          TEMP_PROFILES[@temp_user_data_dir] = Process.pid
         end
 
         # Create prefs.js for BiDi support
@@ -159,6 +168,7 @@ module Puppeteer
         begin
           attempts += 1
           FileUtils.rm_r(@temp_user_data_dir)
+          TEMP_PROFILES.delete(@temp_user_data_dir)
         rescue Errno::ENOENT
           nil
         rescue SystemCallError => error

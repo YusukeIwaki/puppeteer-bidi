@@ -23,7 +23,10 @@ RSpec.describe "Connecting to geckodriver" do
   def wait_for_geckodriver(port)
     Timeout.timeout(10) do
       loop do
-        Socket.tcp(geckodriver_host, port, connect_timeout: 0.1, &:close)
+        # A nonblocking connect can return before the driver starts accepting HTTP.
+        uri = URI("http://#{geckodriver_host}:#{port}/status")
+        response = webdriver_request(uri, Net::HTTP::Get.new(uri))
+        raise "geckodriver status: #{response.code}" unless response.is_a?(Net::HTTPSuccess)
         break
       rescue Errno::ECONNREFUSED, Errno::ETIMEDOUT
         sleep(0.1)

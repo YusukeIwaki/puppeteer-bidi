@@ -7,7 +7,6 @@ module Puppeteer
     # This is a faithful port of Puppeteer's WaitTask implementation:
     # https://github.com/puppeteer/puppeteer/blob/main/packages/puppeteer-core/src/common/WaitTask.ts
     #
-    # Note: signal and AbortSignal are not implemented as they are JavaScript-specific
     class WaitTask
       # Corresponds to Puppeteer's WaitTask constructor
       # @param world [Realm] The realm to execute in (matches Puppeteer's World abstraction)
@@ -117,10 +116,9 @@ module Puppeteer
       # @param error [Exception, nil] Error to reject with
       def terminate(error = nil)
         # Corresponds to Puppeteer's this.#world.taskManager.delete(this)
+        @terminated = true
         @world.task_manager.delete(self)
 
-        # Note: this.#signal?.removeEventListener('abort', this.#onAbortSignal) is skipped
-        # AbortSignal is not implemented
 
         # Clear timeout task
         # Corresponds to Puppeteer's clearTimeout(this.#timeout)
@@ -162,6 +160,10 @@ module Puppeteer
                      create_interval_poller
                    end
 
+          if @terminated
+            stop_and_dispose_poller(poller)
+            return
+          end
           @poller = poller
 
           # Start the poller
@@ -176,6 +178,8 @@ module Puppeteer
 
           # Resolve the result
           # Corresponds to Puppeteer's this.#result.resolve(result);
+          return result_handle.dispose if @terminated
+
           @result.resolve(result_handle)
 
           # Terminate cleanly
@@ -206,7 +210,7 @@ module Puppeteer
           end
         end
 
-        rerun if schedule_rerun && !@result.resolved?
+        rerun if schedule_rerun && !@terminated && !@result.resolved?
       end
 
       # Create RAFPoller instance

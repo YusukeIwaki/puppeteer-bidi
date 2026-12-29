@@ -108,4 +108,38 @@ RSpec.describe Puppeteer::Bidi::Browser do
       expect(browser.connected?).to be(false)
     end
   end
+
+  it "disconnects exactly once when the socket closes without a session.end" do
+    browser, transport = build_browser
+    events = []
+    browser.on(:disconnected) { events << browser.connected? }
+    transport.close
+    transport.close
+    expect(events).to eq([false])
+    expect(browser).not_to be_connected
+  end
+
+  it "registers separate data collectors and sets the default context download behavior" do
+    transport = ScriptedBrowserTransport.new
+    connection = Puppeteer::Bidi::Connection.new(transport)
+    options = { policy: "allow", download_path: "/tmp" }.freeze
+    browser = described_class.create(connection: connection, download_behavior: options)
+    collectors = transport.sent.select { |command| command[:method] == "network.addDataCollector" }
+    expect(collectors.map { |command| command[:params] }).to contain_exactly(
+      { dataTypes: ["request"], maxEncodedDataSize: 20_000_000 },
+      { dataTypes: ["response"], maxEncodedDataSize: 20_000_000 }
+    )
+    download = transport.sent.find { |command| command[:method] == "browser.setDownloadBehavior" }
+    expect(download[:params]).to eq(downloadBehavior: { type: "allowed", destinationFolder: "/tmp" },
+                                    userContexts: ["default"])
+  ensure
+    browser&.disconnect
+  end
+
+  it "rejects target filters before opening a socket or launching a browser" do
+    expect { described_class.connect("ws://localhost", target_filter: ->(_) { true }) }
+      .to raise_error(Puppeteer::Bidi::UnsupportedOperationError, /targetFilter/)
+    expect { described_class.launch(target_filter: ->(_) { true }) }
+      .to raise_error(Puppeteer::Bidi::UnsupportedOperationError, /targetFilter/)
+  end
 end

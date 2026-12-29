@@ -3,6 +3,8 @@
 
 require "json"
 
+require "protocol/http/response"
+
 module Puppeteer
   module Bidi
     # HTTPResponse represents a response to an HTTP request.
@@ -50,6 +52,22 @@ module Puppeteer
       # @rbs return: Hash[Symbol, untyped]
       def remote_address
         { ip: "", port: -1 }
+      end
+
+      # @rbs return: Integer
+      def encoded_data_length
+        [@data["bytesReceived"].to_i, 0].max
+      end
+
+      # @rbs return: Protocol::HTTP::Response
+      def as_fetch_response
+        fields = Protocol::HTTP::Headers.new
+        headers.each do |name, value|
+          values = name == "set-cookie" ? value.lines.map(&:strip).reject(&:empty?) : [value]
+          values.each { |item| fields.add(name, item) }
+        end
+        body = content unless [101, 204, 205, 304].include?(status)
+        Protocol::HTTP::Response[status, fields, body]
       end
 
       # @rbs return: String

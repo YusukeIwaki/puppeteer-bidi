@@ -11,20 +11,20 @@ module Puppeteer
         # Create a navigation instance
         # @rbs browsing_context: BrowsingContext -- The browsing context
         # @rbs return: Navigation -- New navigation instance
-        def self.from(browsing_context)
-          navigation = new(browsing_context)
+        def self.from(browsing_context, id = nil)
+          navigation = new(browsing_context, id)
           navigation.send(:initialize_navigation)
           navigation
         end
 
-        attr_reader :browsing_context, :request
+        attr_reader :browsing_context, :request, :id
 
-        def initialize(browsing_context)
+        def initialize(browsing_context, id = nil)
           super()
           @browsing_context = browsing_context
           @request = nil
           @navigation = nil
-          @id = nil
+          @id = id
           @disposables = Disposable::DisposableStack.new
         end
 
@@ -49,7 +49,7 @@ module Puppeteer
 
         def initialize_navigation
           # Listen for browsing context closure
-          @browsing_context.once(:closed) do
+          listen(@browsing_context, :closed) do
             emit(:failed, {
               url: @browsing_context.url,
               timestamp: Time.now
@@ -58,7 +58,7 @@ module Puppeteer
           end
 
           # Listen for requests with navigation ID
-          @browsing_context.on(:request) do |request|
+          listen(@browsing_context, :request) do |request|
             next unless request.navigation
             next unless matches?(request.navigation)
 
@@ -72,22 +72,29 @@ module Puppeteer
           end
 
           # Listen for nested navigation
-          session.on('browsingContext.navigationStarted') do |info|
+          listen(session, 'browsingContext.navigationStarted') do |info|
             next unless info['context'] == @browsing_context.id
             next if @navigation && !@navigation.disposed?
 
-            @navigation = Navigation.from(@browsing_context)
+            @navigation = Navigation.from(@browsing_context, info["navigation"])
           end
 
-          # Listen for navigation completion events
+          committed = {}
+          listen(session, "browsingContext.navigationCommitted") do |info|
+            next unless info["context"] == @browsing_context.id && info["navigation"]
+
+            committed[info["navigation"]] = true
+            dispose if matches?(info["navigation"])
+          end
+
+          # Ignore late events from the previous document, even if tagged with the new id.
           %w[
             browsingContext.domContentLoaded
             browsingContext.load
-            browsingContext.navigationCommitted
           ].each do |event_name|
-            session.on(event_name) do |info|
+            listen(session, event_name) do |info|
               next unless info['context'] == @browsing_context.id
-              next if info['navigation'].nil?
+              next unless committed[info["navigation"]]
               next unless matches?(info['navigation'])
 
               dispose
@@ -100,7 +107,7 @@ module Puppeteer
             'browsingContext.navigationFailed' => :failed,
             'browsingContext.navigationAborted' => :aborted
           }.each do |event_name, emit_event|
-            session.on(event_name) do |info|
+            listen(session, event_name) do |info|
               next unless info['context'] == @browsing_context.id
               next unless matches?(info['navigation'])
 

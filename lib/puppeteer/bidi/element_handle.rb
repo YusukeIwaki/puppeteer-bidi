@@ -108,7 +108,10 @@ module Puppeteer
       # @rbs timeout: Numeric? -- Wait timeout in ms
       # @rbs &block: ((ElementHandle?) -> void)? -- Optional block called with element
       # @rbs return: ElementHandle? -- Element or nil if hidden
-      def wait_for_selector(selector, visible: nil, hidden: nil, timeout: nil, &block)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def wait_for_selector(selector, visible: nil, hidden: nil, timeout: nil, signal: nil, &block)
+        return signal.run { wait_for_selector(selector, visible: visible, hidden: hidden, timeout: timeout, &block) } if signal
+
         result = QueryHandler.instance.get_query_handler_and_selector(selector)
         result.query_handler.new.wait_for(self, result.updated_selector, visible: visible, hidden: hidden, polling: result.polling, timeout: timeout, &block)
       end
@@ -118,14 +121,62 @@ module Puppeteer
       # @rbs count: Integer -- Number of clicks
       # @rbs delay: Numeric? -- Delay between clicks in ms
       # @rbs offset: Hash[Symbol, Numeric]? -- Click offset from element center
+      # @rbs check_coverage: bool -- Check for an obstruction at the click point
       # @rbs return: void
-      def click(button: 'left', count: 1, delay: nil, offset: nil)
+      def click(button: 'left', count: 1, delay: nil, offset: nil, check_coverage: true)
         assert_not_disposed
 
         scroll_into_view_if_needed
-        point = clickable_point(offset: offset)
+        box = clickable_box(offset: offset, check_coverage: check_coverage)
+        if box && box[:covered_by]
+          evaluate("element => element.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'})")
+          box = clickable_box(offset: offset, check_coverage: true)
+          if box && box[:covered_by]
+            raise Error, "Node is covered by #{box[:covered_by]} at the click point"
+          end
+        end
+        point = point_from_box(box, offset)
 
         frame.page.mouse.click(point.x, point.y, button: button, count: count, delay: delay)
+      end
+
+      # @rbs target: ElementHandle | Hash[Symbol, Numeric] | Point -- Destination
+      # @rbs return: void
+      def drag(target)
+        mouse = frame.page.mouse
+        pressed = mouse.dragging?
+        begin
+          raise Error, "Node is detached from document" unless evaluate("element => element.isConnected")
+
+          scroll_into_view_if_needed
+          unless pressed
+            hover
+            mouse.down
+            pressed = true
+            mouse.dragging = true
+          end
+          if target.is_a?(ElementHandle)
+            target.hover
+          else
+            target.is_a?(Point) ? mouse.move(target.x, target.y) : mouse.move(target[:x], target[:y])
+          end
+        rescue StandardError
+          mouse.dragging = false
+          begin
+            mouse.up if pressed
+          rescue StandardError => release_error
+            warn(release_error.full_message) if ENV["DEBUG_BIDI_COMMAND"]
+          end
+          raise
+        end
+      end
+
+      # @rbs source: ElementHandle -- Dragged element
+      # @rbs return: void
+      def drop(source)
+        source.drag(self)
+        frame.page.mouse.dragging = false
+        frame.page.mouse.up
       end
 
       # Type text into the element
@@ -432,7 +483,8 @@ module Puppeteer
           (element, threshold) => {
             return new Promise(resolve => {
               const observer = new IntersectionObserver(entries => {
-                resolve(entries[0].intersectionRatio > threshold);
+                const ratio = entries[0].intersectionRatio;
+                resolve(threshold === 1 ? ratio === 1 : ratio > threshold);
                 observer.disconnect();
               });
               observer.observe(element);
@@ -449,7 +501,10 @@ module Puppeteer
       def clickable_point(offset: nil)
         assert_not_disposed
 
-        box = clickable_box
+        point_from_box(clickable_box, offset)
+      end
+
+      def point_from_box(box, offset)
         raise 'Node is either not clickable or not an Element' unless box
 
         if offset
@@ -604,31 +659,141 @@ module Puppeteer
       # Following Puppeteer's implementation:
       # https://github.com/puppeteer/puppeteer/blob/main/packages/puppeteer-core/src/api/ElementHandle.ts#clickableBox
       # @rbs return: Hash[Symbol, Numeric]? -- Clickable box or nil
-      def clickable_box
+      def clickable_box(offset: nil, check_coverage: false)
         assert_not_disposed
 
-        # Get client rects - returns multiple boxes for wrapped elements
-        boxes = evaluate(<<~JS)
-          element => {
+        boxes = evaluate(<<~'JS', offset, check_coverage && !frame.parent_frame)
+          (element, offset, checkCovered) => {
             if (!(element instanceof Element)) {
               return null;
             }
-            return [...element.getClientRects()].map(rect => {
-              return {x: rect.x, y: rect.y, width: rect.width, height: rect.height};
-            });
+            const root = element.getRootNode();
+            const viewportWidth = document.documentElement.clientWidth;
+            const viewportHeight = document.documentElement.clientHeight;
+            // Walks the flat tree, i.e. through slots and shadow hosts.
+            const isFlatTreeAncestor = (ancestor, node) => {
+              let current = node;
+              while (current) {
+                if (current === ancestor) {
+                  return true;
+                }
+                current =
+                  current instanceof ShadowRoot
+                    ? current.host
+                    : ((current instanceof Element ? current.assignedSlot : null) ??
+                      current.parentNode);
+              }
+              // Element.assignedSlot returns null for slots in closed shadow
+              // roots, so the walk cannot see them. The slot assignment can
+              // still be checked from within the tree via assignedNodes.
+              if (ancestor instanceof Element) {
+                for (const slot of ancestor.querySelectorAll('slot')) {
+                  if (slot.assignedNodes({flatten: true}).includes(node)) {
+                    return true;
+                  }
+                }
+              }
+              return false;
+            };
+            const boxes = [];
+            for (const rect of element.getClientRects()) {
+              // Clip the rect to the viewport of the frame of the element. The
+              // click point and the covered check are computed from this box.
+              const x = Math.max(rect.x, 0);
+              const y = Math.max(rect.y, 0);
+              const width = Math.max(
+                Math.min(rect.x + rect.width, viewportWidth) - x,
+                0,
+              );
+              const height = Math.max(
+                Math.min(rect.y + rect.height, viewportHeight) - y,
+                0,
+              );
+              const box = {
+                x,
+                y,
+                width,
+                height,
+                coveredBy: null,
+              };
+              boxes.push(box);
+              if (!checkCovered || width < 1 || height < 1) {
+                continue;
+              }
+              // elementFromPoint is only defined on Document and ShadowRoot. For
+              // other roots the covered check cannot run.
+              const topElement =
+                root instanceof Document || root instanceof ShadowRoot
+                  ? root.elementFromPoint(
+                      offset ? x + offset.x : x + width / 2,
+                      offset ? y + offset.y : y + height / 2,
+                    )
+                  : null;
+              if (
+                !topElement ||
+                isFlatTreeAncestor(element, topElement) ||
+                isFlatTreeAncestor(topElement, element)
+              ) {
+                continue;
+              }
+              // A click on a label activates its control and the other way round.
+              if (
+                element instanceof HTMLLabelElement &&
+                element.control === topElement
+              ) {
+                continue;
+              }
+              // A click inside a label activates the labeled control.
+              if (element.closest('label')?.control === topElement) {
+                continue;
+              }
+              if (
+                element instanceof HTMLElement &&
+                'labels' in element &&
+                element.labels instanceof NodeList &&
+                [...element.labels].some(label => {
+                  return label.contains(topElement);
+                })
+              ) {
+                continue;
+              }
+              const id = topElement.id ? `#${topElement.id}` : '';
+              box.coveredBy = `<${topElement.localName}${id}>`;
+            }
+            return boxes;
           }
         JS
+        return nil if !boxes || boxes.empty?
 
-        return nil unless boxes&.is_a?(Array) && !boxes.empty?
+        current = frame
+        while (parent = current.parent_frame)
+          handle = current.frame_element
+          raise UnsupportedOperationError, "Unsupported frame type" unless handle
 
-        # Intersect boxes with frame boundaries
-        intersect_bounding_boxes_with_frame(boxes)
+          begin
+            origin = handle.evaluate(<<~JS)
+              element => {
+                if (!element.getClientRects().length) return null;
+                const rect = element.getBoundingClientRect();
+                const style = getComputedStyle(element);
+                return {
+                  x: rect.x + parseInt(style.paddingLeft, 10) + parseInt(style.borderLeftWidth, 10),
+                  y: rect.y + parseInt(style.paddingTop, 10) + parseInt(style.borderTopWidth, 10)
+                };
+              }
+            JS
+            return nil unless origin
 
-        # TODO: Handle parent frames (for iframe support)
-        # frame = self.frame
-        # while (parent_frame = frame.parent_frame)
-        #   # Adjust coordinates for parent frame offset
-        # end
+            boxes.each do |box|
+              box["x"] += origin["x"]
+              box["y"] += origin["y"]
+            end
+            handle.send(:intersect_bounding_boxes_with_frame, boxes)
+          ensure
+            handle.dispose
+          end
+          current = parent
+        end
 
         # Find first box with valid dimensions
         box = boxes.find { |rect| rect['width'] >= 1 && rect['height'] >= 1 }
@@ -638,7 +803,8 @@ module Puppeteer
           x: box['x'],
           y: box['y'],
           width: box['width'],
-          height: box['height']
+          height: box['height'],
+          covered_by: box['coveredBy']
         }
       end
 

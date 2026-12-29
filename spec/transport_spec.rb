@@ -48,6 +48,12 @@ RSpec.describe Puppeteer::Bidi::Transport do
       self
     end
 
+    def send_fragments(first, last)
+      socket = @mutex.synchronize { @sockets.first }
+      socket.write([0x01, first.bytesize].pack("CC") + first)
+      write_frame(socket, 0x00, last)
+    end
+
     def stop
       @server.close rescue nil
       @accept_thread&.join(2)
@@ -297,5 +303,29 @@ RSpec.describe Puppeteer::Bidi::Transport do
         end
       end
     end
+  end
+
+  it "times out a peer that accepts TCP without completing the handshake" do
+    peer = TCPServer.new("127.0.0.1", 0)
+    transport = described_class.new("ws://127.0.0.1:#{peer.addr[1]}/", ws_options: { handshake_timeout: 100 })
+    expect { transport.connect.wait }.to raise_error(Puppeteer::Bidi::TimeoutError, /handshake/)
+    expect(transport).not_to be_connected
+  ensure
+    transport&.close
+    peer&.close
+  end
+
+  it "checks maxPayload over all fragments and allows exactly the configured size" do
+    server = start_test_server
+    options = { "maxPayload" => 7 }.freeze
+    transport = described_class.new(test_url(server), ws_options: options, logger: ->(_) { nil })
+    messages = []
+    transport.on_message { |data| messages << data }
+    connect_transport(transport)
+    server.send_fragments('{"a"', ':1}')
+    wait_until { messages.size == 1 }
+    server.send_fragments('{"a"', ':12}')
+    wait_until { transport.closed? }
+    expect(messages).to eq([{ "a" => 1 }])
   end
 end

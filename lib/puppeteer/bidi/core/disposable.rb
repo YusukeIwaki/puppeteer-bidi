@@ -54,7 +54,10 @@ module Puppeteer
           def dispose
             return if @disposed
             @disposed = true
+            @subscriptions&.each { |source, event, callback| source.off(event, &callback) }
+            @subscriptions = nil
             perform_dispose
+            remove_all_listeners
           end
 
           # @rbs return: bool
@@ -63,6 +66,12 @@ module Puppeteer
           end
 
           protected
+
+          # Bind external listeners to the lifetime of this object.
+          def listen(source, event, &callback)
+            (@subscriptions ||= []) << [source, event, callback]
+            source.on(event, &callback)
+          end
 
           # Override this method to perform cleanup
           # @rbs return: void

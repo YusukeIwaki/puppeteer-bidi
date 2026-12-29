@@ -5,29 +5,22 @@ require 'spec_helper'
 RSpec.describe 'Browser' do
   describe 'Browser.connected' do
     it 'should set the browser connected state' do
-      with_test_state do |browser:, **|
-        browser_ws_endpoint = browser.ws_endpoint
-
+      with_browser do |browser|
+        endpoint = browser.ws_endpoint
         begin
-          new_browser = Puppeteer::Bidi::Browser.connect(browser_ws_endpoint)
-        rescue Puppeteer::Bidi::Connection::ProtocolError => error
-          raise unless error.message.include?('Maximum number of active sessions')
+          expect(browser).to be_connected
+          browser.disconnect
+          expect(browser).not_to be_connected
 
-          # Firefox's WebDriver BiDi server allows a single active session, so a second
-          # connection to the shared test browser cannot start a session.
-          # Upstream allows FAIL/PASS for this Firefox remote-lifecycle case
-          # (TestExpectations at puppeteer-v25.11.0); recheck if the browser
-          # lifts the limit.
-          pending "Firefox WebDriver BiDi supports a single active session: #{error.message}"
-          raise error
-        end
-
-        begin
-          expect(new_browser.connected?).to be(true)
+          new_browser = Puppeteer::Bidi::Browser.connect(endpoint)
+          expect(new_browser).to be_connected
           new_browser.disconnect
-          expect(new_browser.connected?).to be(false)
+          expect(new_browser).not_to be_connected
         ensure
-          new_browser.close unless new_browser.closed?
+          # The owning launcher reaps Firefox even if reconnecting fails.
+          new_browser&.disconnect if new_browser&.connected?
+          cleanup = Puppeteer::Bidi::Browser.connect(endpoint) rescue nil
+          cleanup&.close
         end
       end
     end

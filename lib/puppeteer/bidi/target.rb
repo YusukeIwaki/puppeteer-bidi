@@ -3,7 +3,21 @@
 
 module Puppeteer
   module Bidi
+    module Target
+      # @rbs return: bool
+      def unloaded?
+        false
+      end
+
+      # @rbs return: void
+      def close
+        raise UnsupportedOperationError
+      end
+    end
+
     class BrowserTarget
+      include Target
+
       # @rbs browser: Browser
       # @rbs logger: (^(String) -> (^(untyped) -> void)?)? -- Logger factory
       # @rbs return: void
@@ -44,6 +58,13 @@ module Puppeteer
     end
 
     class PageTarget
+      include Target
+
+      # @rbs return: void
+      def close
+        @page.close
+      end
+
       # @rbs page: Page
       # @rbs logger: (^(String) -> (^(untyped) -> void)?)? -- Logger factory
       # @rbs return: void
@@ -84,6 +105,8 @@ module Puppeteer
     end
 
     class FrameTarget
+      include Target
+
       # @rbs frame: Frame
       # @rbs logger: (^(String) -> (^(untyped) -> void)?)? -- Logger factory
       # @rbs return: void

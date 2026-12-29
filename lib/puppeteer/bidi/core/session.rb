@@ -36,6 +36,13 @@ module Puppeteer
 
           # Forward BiDi events from connection to session
           setup_event_forwarding
+          listen(@connection, :closed) { dispose }
+          dispose if @connection.closed?
+        end
+
+        def take_pending_console
+          pending, @pending_console = @pending_console, nil
+          pending || []
         end
 
         # Check if the session has ended
@@ -44,6 +51,15 @@ module Puppeteer
         end
 
         alias disposed? ended?
+
+        def dispose
+          return if @disposed || @ending
+
+          @ending = true
+          @reason ||= "Session already destroyed, probably because the connection broke."
+          emit(:ended, @reason)
+          super
+        end
 
         # Send a BiDi command through this session
         # @rbs method: String -- BiDi method name
@@ -87,8 +103,6 @@ module Puppeteer
         protected
 
         def perform_dispose
-          @reason ||= 'Session already destroyed, probably because the connection broke.'
-          emit(:ended, @reason)
           @disposables.dispose
           super
         end
@@ -144,11 +158,16 @@ module Puppeteer
             'script.message',
             'log.entryAdded',
             'input.fileDialogOpened',
+            'bluetooth.requestDevicePromptUpdated',
           ]
 
           bidi_events.each do |event_name|
-            @connection.on(event_name) do |params|
-              emit(event_name.to_sym, params)
+            listen(@connection, event_name) do |params|
+              if event_name == "log.entryAdded" && params["type"] == "console" && !@browser
+                (@pending_console ||= []) << params
+              else
+                emit(event_name.to_sym, params)
+              end
             end
           end
         end

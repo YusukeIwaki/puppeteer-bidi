@@ -20,4 +20,14 @@ RSpec.describe Puppeteer::Bidi::Core::EventEmitter do
     expect(emitter.once(:event, &listener)).to equal(emitter)
     expect(emitter.off(:event, &listener)).to equal(emitter)
   end
+
+  it "removes only the latest subscription by its original callback" do
+    seen = []
+    callback = proc { |value| seen << value }
+    emitter.on(:event, &callback).once(:event, &callback).off(:event, &callback)
+    emitter.emit(:event, 1)
+    emitter.emit(:event, 2)
+    emitter.off(:event, &callback).emit(:event, 3)
+    expect(seen).to eq([1, 2])
+  end
 end

@@ -55,6 +55,12 @@ module Puppeteer
         @user_context.once(:closed) { @emitter.dispose }
       end
 
+      # @api private
+      def emit_page_event(event, data)
+        @emitter.emit(event, data)
+        @browser.emit_page_event(event, data)
+      end
+
       # Register an event listener
       # @rbs event: Symbol | String -- Event name
       # @rbs &block: (untyped) -> void -- Event handler
@@ -89,7 +95,9 @@ module Puppeteer
       # @rbs return: Page -- New page instance
       def new_page(background: nil, type: nil, window_bounds: nil)
         create_type = type.to_s == 'window' ? 'window' : 'tab'
-        browsing_context = @user_context.create_browsing_context(create_type, background: background)
+        browsing_context = @browser.screenshot_lock.synchronize do
+          @user_context.create_browsing_context(create_type, background: background)
+        end
         page = page_for(browsing_context)
 
         if create_type == 'window' && window_bounds
@@ -129,10 +137,11 @@ module Puppeteer
       # @rbs timeout: Integer? -- Timeout in milliseconds (default: 30000)
       # @rbs &predicate: (PageTarget | FrameTarget) -> boolish -- Predicate evaluated against each target
       # @rbs return: PageTarget | FrameTarget -- Matching target
-      def wait_for_target(timeout: nil, &predicate)
+      # @rbs signal: AbortSignal? -- Cancel this operation
+      def wait_for_target(timeout: nil, signal: nil, &predicate)
         predicate ||= ->(_target) { true }
 
-        browser.wait_for_target(timeout: timeout) do |target|
+        browser.wait_for_target(timeout: timeout, signal: signal) do |target|
           (target.is_a?(PageTarget) || target.is_a?(FrameTarget)) &&
             target.browser_context == self &&
             predicate.call(target)
@@ -255,6 +264,7 @@ module Puppeteer
             @emitter.emit(:targetdestroyed, page_target)
           end
 
+          page.main_frame
           @emitter.emit(:targetcreated, page_target)
           page
         end
@@ -313,7 +323,12 @@ module Puppeteer
           end
           raise ArgumentError, 'permission name is required' if descriptor[:name].nil?
 
-          -> { @user_context.set_permissions(origin.to_s, { name: descriptor[:name] }, state.to_s).wait }
+          raise UnsupportedOperationError, "sysex is not supported by WebDriver BiDi" if descriptor[:sysex]
+
+          lambda do
+            @overrides << { origin: origin.to_s, permission: descriptor[:name] }
+            @user_context.set_permissions(origin.to_s, { name: descriptor[:name] }, state.to_s).wait
+          end
         end
 
         AsyncUtils.await_promise_all(*tasks) unless tasks.empty?
@@ -369,29 +384,27 @@ module Puppeteer
         filter = CookieUtils.normalize_cookie_input(raw_filter)
         return false unless filter["name"] == cookie["name"]
 
-        return true if filter.key?("domain") && filter["domain"] == cookie["domain"]
-        return true if filter.key?("path") && filter["path"] == cookie["path"]
+        %w[domain path].each do |key|
+          return false if filter.key?(key) && filter[key] != cookie[key]
+        end
 
-        if filter.key?("partitionKey") && cookie.key?("partitionKey")
-          cookie_partition = cookie["partitionKey"]
-          unless cookie_partition.is_a?(Hash)
-            raise Error, "Unexpected string partition key"
-          end
+        if filter.key?("partitionKey")
+          actual = cookie["partitionKey"]
+          return false unless actual
+          raise Error, "Unexpected string partition key" unless actual.is_a?(Hash)
 
-          filter_partition = filter["partitionKey"]
-          if filter_partition.is_a?(String)
-            return true if filter_partition == cookie_partition["sourceOrigin"]
-          elsif filter_partition.is_a?(Hash)
-            normalized_partition = CookieUtils.normalize_cookie_input(filter_partition)
-            return true if normalized_partition["sourceOrigin"] == cookie_partition["sourceOrigin"]
+          key = filter["partitionKey"]
+          key = key.is_a?(String) ? { "sourceOrigin" => key } : CookieUtils.normalize_cookie_input(key)
+          return false unless key["sourceOrigin"] == actual["sourceOrigin"]
+          if key.key?("hasCrossSiteAncestor")
+            return false unless key["hasCrossSiteAncestor"] == actual["hasCrossSiteAncestor"]
           end
         end
 
         if filter.key?("url")
           url = URI.parse(filter["url"])
-          url_path = url.path
-          url_path = "/" if url_path.nil? || url_path.empty?
-          return true if url.host == cookie["domain"] && url_path == cookie["path"]
+          path = url.path.to_s.empty? ? "/" : url.path
+          return false unless url.host == cookie["domain"] && path == cookie["path"]
         end
 
         true

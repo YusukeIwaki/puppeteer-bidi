@@ -21,6 +21,10 @@ module Puppeteer
       Result = Data.define(:updated_selector, :polling, :query_handler)
 
       def get_query_handler_and_selector(selector)
+        @custom&.each do |name, handler|
+          result = detect_handler_from_selector(name, handler, selector)
+          return result if result
+        end
         builtin_query_handler_entries.each do |name, handler|
           if (result = detect_handler_from_selector(name, handler, selector))
             return result
@@ -28,6 +32,41 @@ module Puppeteer
         end
 
         analyze_default_query_handler(selector)
+      end
+
+      def register(name, query_one: nil, query_all: nil)
+        @custom ||= {}
+        raise Error, "Cannot register over existing handler: #{name}" if @custom.key?(name)
+        raise Error, "Custom query handler names may only contain [a-zA-Z]" unless name.match?(/\A[a-zA-Z]+\z/)
+        raise Error, "At least one query method must be implemented." unless query_one || query_all
+
+        @custom[name] = Class.new(CustomQueryHandler) do
+          define_method(:handler_name) { name }
+        end
+        @scripts = scripts.merge(name => <<~JS).freeze
+          util.customQuerySelectors.register(#{JSON.generate(name)}, {
+            queryOne: #{query_one || "undefined"}, queryAll: #{query_all || "undefined"}
+          });
+        JS
+      end
+
+      def scripts
+        @scripts ||= {}.freeze
+      end
+
+      def names
+        scripts.keys
+      end
+
+      def unregister(name)
+        raise Error, "Cannot unregister unknown handler: #{name}" unless @custom&.delete(name)
+
+        @scripts = scripts.except(name).freeze
+      end
+
+      def clear
+        @custom = {}
+        @scripts = {}.freeze
       end
 
       private
@@ -76,7 +115,7 @@ module Puppeteer
 
         Result.new(
           updated_selector: JSON.generate(selectors),
-          polling: (has_aria ? 'raf' : 'mutation'),
+          polling: (has_aria || has_pseudo_classes ? 'raf' : 'mutation'),
           query_handler: resolve_handler_constant('PQueryHandler'),
         )
       rescue StandardError
@@ -289,6 +328,35 @@ module Puppeteer
           return PuppeteerUtil.checkVisibility(element, visibility === null ? undefined : visibility);
         }
         JAVASCRIPT
+      end
+    end
+
+    class CustomQueryHandler < BaseQueryHandler
+      private
+
+      def query_one_script
+        "(util, root, selector) => util.customQuerySelectors.get('#{handler_name}').querySelector(root, selector)"
+      end
+
+      def query_all_script
+        <<~JS
+          async (util, root, selector) => {
+            const handler = util.customQuerySelectors.get('#{handler_name}');
+            const results = [];
+            for await (const node of handler.querySelectorAll(root, selector)) results.push(node);
+            return results;
+          }
+        JS
+      end
+
+      def wait_for_selector_script
+        <<~JS
+          async (util, selector, root, visibility) => {
+            const handler = util.customQuerySelectors.get('#{handler_name}');
+            const node = await handler.querySelector(root || document, selector);
+            return util.checkVisibility(node, visibility === null ? undefined : visibility);
+          }
+        JS
       end
     end
 

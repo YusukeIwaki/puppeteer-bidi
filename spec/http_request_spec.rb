@@ -10,10 +10,7 @@ RSpec.describe Puppeteer::Bidi::HTTPRequest do
   end
 
   def fake_core_request(id: "req-1")
-    request = double("core_request", id: id, blocked?: false)
-    allow(request).to receive(:on)
-    allow(request).to receive(:once)
-    request
+    Puppeteer::Bidi::Core::Request.new(nil, { "request" => { "request" => id }, "isBlocked" => false })
   end
 
   def fake_frame
@@ -81,18 +78,14 @@ RSpec.describe Puppeteer::Bidi::HTTPRequest do
 
   describe ".from" do
     it "retains the logger and propagates it to redirect requests" do
-      redirect_handlers = {}
       core_request = fake_core_request
-      allow(core_request).to receive(:on) do |event, &block|
-        redirect_handlers[event] = block if event == :redirect
-      end
 
       request = described_class.from(core_request, fake_frame, false, logger: logger)
 
       expect(request.instance_variable_get(:@logger)).to be(logger)
 
       redirected = fake_core_request(id: "req-2")
-      redirect_handlers[:redirect].call(redirected)
+      core_request.emit(:redirect, redirected)
 
       chain = request.redirect_chain
       expect(chain).to eq([request])
