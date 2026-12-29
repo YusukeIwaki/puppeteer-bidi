@@ -40,6 +40,10 @@ module Puppeteer
 
         attr_reader :browsing_context, :error, :response
 
+        # Navigation can read the response after completion has removed every
+        # listener. Keep the wrapper alive for exactly as long as this request.
+        attr_accessor :http_request #: HTTPRequest?
+
         def initialize(browsing_context, event)
           super()
           @browsing_context = browsing_context

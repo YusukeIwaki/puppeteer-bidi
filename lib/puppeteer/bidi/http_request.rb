@@ -102,12 +102,6 @@ module Puppeteer
         "failed" => "Failed",
       }.freeze
 
-      REQUESTS = begin
-        ObjectSpace::WeakMap.new
-      rescue NameError
-        {}
-      end
-
       # @rbs core_request: Core::Request -- Underlying BiDi request
       # @rbs frame: Frame -- Owning frame
       # @rbs interception_enabled: bool -- Whether interception is enabled
@@ -124,7 +118,7 @@ module Puppeteer
       # @rbs core_request: Core::Request -- Underlying core request
       # @rbs return: HTTPRequest? -- Mapped request
       def self.for_core_request(core_request)
-        REQUESTS[core_request]
+        core_request.http_request
       end
 
       attr_reader :id
@@ -159,7 +153,7 @@ module Puppeteer
           abort_reason: nil,
         }
 
-        REQUESTS[@request] = self
+        @request.http_request = self
       end
 
       # @rbs return: String -- Request URL
