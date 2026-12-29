@@ -3,7 +3,7 @@
 ## Start Here (Project-Specific Guidance)
 
 - Read `CLAUDE.md` and `CLAUDE/` first; they define the core async architecture, porting workflow, and testing strategy.
-- Ruby: requires `>= 3.2` (CI covers 3.2–3.4). Prefer a version manager (`rbenv`, `asdf`, etc.) over system Ruby.
+- Ruby: requires `>= 3.2` (CI runs RSpec on 3.2–3.4 and 4.0, with detailed checks on 4.1). Prefer a version manager (`rbenv`, `asdf`, etc.) over system Ruby.
 
 ## Project Structure & Module Organization
 
