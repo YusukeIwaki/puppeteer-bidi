@@ -9,9 +9,9 @@ Guide for reproducing Linux CI failures locally on macOS.
 
 ## Using Dockerfile.ci-test
 
-The repository includes `Dockerfile.ci-test` which mirrors the GitHub Actions Ruby 4.0 CI environment:
+The repository includes `Dockerfile.ci-test` which mirrors the GitHub Actions Ruby 4.1 CI environment:
 
-- Base image: `ruby:4.0-slim-bookworm`
+- Base image: `ruby:4.1-slim-bookworm`
 - Firefox Nightly installed via Mozilla APT repository
 - All necessary build dependencies
 

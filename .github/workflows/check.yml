@@ -37,7 +37,7 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "3.4"
+          ruby-version: "4.1"
           bundler-cache: true
 
       - name: Determine Puppeteer commit
@@ -63,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ruby-version: ["3.2", "3.3", "3.4"]
+        ruby-version: ["3.2", "3.3", "3.4", "4.0"]
 
     steps:
       - uses: actions/checkout@v4
@@ -103,7 +103,7 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "3.4"
+          ruby-version: "4.1"
           bundler-cache: true
 
       - name: Setup Firefox
@@ -129,11 +129,11 @@ jobs:
             bundle exec rspec spec/geckodriver/
 
   rspec_ruby4_debian:
-    name: RSpec (debian / Ruby 4.0)
+    name: RSpec (debian / Ruby 4.1)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
-      image: ruby:4.0-slim-bookworm
+      image: ruby:4.1-slim-bookworm
 
     steps:
       - name: Install system dependencies
@@ -191,7 +191,7 @@ jobs:
           FIREFOX_PATH: /usr/bin/firefox-nightly
 
   rspec_ruby4_macos:
-    name: RSpec (macos / Ruby 4.0+)
+    name: RSpec (macos / Ruby 4.1)
     runs-on: macos-latest
     timeout-minutes: 30
 
@@ -201,7 +201,7 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "4.0"
+          ruby-version: "4.1"
           bundler-cache: true
 
       - name: Setup Firefox
@@ -273,7 +273,7 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "3.4"
+          ruby-version: "4.1"
           bundler-cache: true
 
       - name: Run RuboCop
@@ -290,7 +290,7 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "3.4"
+          ruby-version: "4.1"
           bundler-cache: true
 
       - name: Generate RBS files
